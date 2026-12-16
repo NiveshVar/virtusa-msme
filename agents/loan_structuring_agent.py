@@ -3,7 +3,9 @@
 Model / tooling : Constraint solver on the standard reducing-balance EMI formula. It finds the largest
                   principal whose EMI keeps DSCR ≥ policy minimum on VERIFIED cash flow, then applies the
                   risk-based rate band from policy.
-Recommendation  : APPROVE · CONDITIONAL_APPROVE · REQUEST_DOCUMENTS · REFER_TO_OFFICER.
+Recommendation  : APPROVE · CONDITIONAL_APPROVE · REQUEST_DOCUMENTS · REFER_TO_OFFICER · IDENTITY_MISMATCH.
+                  IDENTITY_MISMATCH is a hard stop: the documents do not belong to the applicant, so no amount,
+                  rate or EMI is computed and the officer cannot approve the case until correct documents are run.
                   The agent never auto-rejects and never decides: the bank officer does.
 """
 from __future__ import annotations
@@ -18,6 +20,7 @@ LABELS = {
     "CONDITIONAL_APPROVE": "Recommend conditional approval",
     "REQUEST_DOCUMENTS": "Request additional documents",
     "REFER_TO_OFFICER": "Refer to officer for detailed review",
+    "IDENTITY_MISMATCH": "Identity mismatch – documents do not match the applicant",
 }
 
 
@@ -34,6 +37,22 @@ class LoanStructuringAgent(BaseAgent):
         app, pol = ctx.app, ctx.policy
         requested = float(app["loan_amount"])
         tenure = int(app["tenure_months"]) or pol["default_tenure_months"]
+        identity = comp.get("identity") or {}
+        if identity.get("mismatch"):
+            failures = identity.get("failures", [])
+            ctx.trace(f"Hard stop: {len(failures)} identity check(s) failed – no loan terms computed")
+            data = {"available": False, "hard_stop": True, "recommendation": "IDENTITY_MISMATCH",
+                    "recommendation_label": LABELS["IDENTITY_MISMATCH"], "requested_amount": requested,
+                    "rationale": ["The names / PAN on the submitted documents do not match the applicant on the application form, "
+                                  "so the documents do not prove the applicant's identity, income or business.",
+                                  "Revenue, DSCR and risk figures describe the owner of those documents, not this applicant; "
+                                  "no amount, rate or EMI has been calculated."],
+                    "conditions": ["Obtain the applicant's own KYC, ITR, GST return and bank statement, then re-run the underwriting."]
+                                  + [f"Failed identity check – {f}" for f in failures],
+                    "identity_failures": failures}
+            return AgentResult(data=data, summary="Identity mismatch – documents do not match the applicant · no loan terms calculated",
+                               status="degraded",
+                               evidence=[{"ref": "IDENTITY", "doc": "compliance", "note": f} for f in failures])
 
         if not risk.get("available"):
             data = {"available": False, "recommendation": "REQUEST_DOCUMENTS", "recommendation_label": LABELS["REQUEST_DOCUMENTS"],

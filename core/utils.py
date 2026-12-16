@@ -95,8 +95,60 @@ _NAME_NOISE = {
 
 
 def _name_tokens(s: str) -> list[str]:
-    s = re.sub(r"[^A-Za-z0-9& ]+", " ", (s or "").upper())
+    s = re.sub(r"\bM\s*[/.]\s*S\b\.?", " ", (s or "").upper())          # "M/s", "M.S." (messrs) before splitting
+    s = re.sub(r"[^A-Za-z0-9& ]+", " ", s)
     return [t for t in s.split() if t and t not in _NAME_NOISE]
+
+
+# Words that describe a line of business rather than identify one. Two firms that share only these
+# ("Siva Textiles" vs "Sri Lakshmi Textiles") are different businesses, so they are ignored when matching.
+_BUSINESS_GENERIC = {
+    "TEXTILES", "TEXTILE", "TEX", "FABRICS", "GARMENTS", "APPARELS", "MILLS", "TRADERS", "TRADING", "TRADE",
+    "ENTERPRISES", "ENTERPRISE", "INDUSTRIES", "INDUSTRY", "EXPORTS", "IMPORTS", "EXPORT", "IMPORT", "FOODS", "FOOD",
+    "MOTORS", "AUTOMOBILES", "AUTOMOBILE", "AUTO", "GARAGE", "WORKS", "WORKSHOP", "STORE", "STORES", "SHOP", "MART",
+    "AGENCIES", "AGENCY", "COMPANY", "CO", "CORPORATION", "CORP", "SERVICES", "SERVICE", "SOLUTIONS", "GROUP",
+    "INTERNATIONAL", "INDIA", "CENTRE", "CENTER", "HARDWARE", "ELECTRICALS", "ELECTRONICS", "ASSOCIATES", "SONS",
+    "BROTHERS", "BROS", "CONSTRUCTIONS", "CONSTRUCTION", "ENGINEERING", "PRODUCTS", "DISTRIBUTORS", "SUPPLIERS",
+    "MANUFACTURING", "MANUFACTURERS", "OPC", "FIRM", "CONCERN",
+}
+_MATCH_RANK = {"fail": 0, "warn": 1, "pass": 2}
+
+
+def name_match(declared: str, document: str, kind: str = "person") -> tuple[str, float, str]:
+    """Compare a name typed on the application with the name printed on a document.
+
+    Returns (status, score, note) with status pass | warn | fail:
+      pass – every word matches both ways (word order, titles, M/S and small OCR typos tolerated)
+      warn – only part of the name matches (e.g. a first name alone) or the spelling is loosely similar
+      fail – the names identify different people or businesses
+    kind="business" ignores generic trade words such as Textiles or Traders, so only the distinctive
+    part of a firm's name decides the match."""
+    ta, tb = _name_tokens(declared), _name_tokens(document)
+    if not ta or not tb:
+        return "warn", 0.0, "name could not be compared"
+    if kind == "business":
+        da = [t for t in ta if t not in _BUSINESS_GENERIC]
+        dbt = [t for t in tb if t not in _BUSINESS_GENERIC]
+        if da and dbt:
+            ta, tb = da, dbt
+    score = SequenceMatcher(None, " ".join(sorted(ta)), " ".join(sorted(tb))).ratio()
+
+    def covered(words, others):
+        return all(any(SequenceMatcher(None, w, o).ratio() >= 0.85 for o in others) for w in words)
+
+    a_in_b, b_in_a = covered(ta, tb), covered(tb, ta)
+    if (a_in_b and b_in_a) or score >= 0.85:
+        return "pass", round(max(score, 0.9), 3), "match"
+    if a_in_b or b_in_a:
+        return "warn", round(max(score, 0.7), 3), "partial match – only part of the name matches"
+    if score >= 0.6:
+        return "warn", round(score, 3), "names are only loosely similar"
+    return "fail", round(score, 3), "different name"
+
+
+def best_match(*results: tuple[str, float, str]) -> tuple[str, float, str]:
+    """The strongest of several name_match results (pass beats warn beats fail, then by score)."""
+    return max(results, key=lambda r: (_MATCH_RANK[r[0]], r[1]))
 
 
 def name_similarity(a: str, b: str) -> float:

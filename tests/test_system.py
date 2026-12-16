@@ -158,6 +158,78 @@ def test_name_mismatch_and_bad_pan_flagged():
     assert comp["status"] != "COMPLIANT" and comp["inconsistencies"]
 
 
+# ---------------------------------------------------------------------------- identity / name matching
+def test_name_matching_rules():
+    from core.utils import name_match
+    cases = [  # (application, document, kind, expected)
+        ("Rajesh Kumar", "RAJESH KUMAR", "person", "pass"),
+        ("Kumar Rajesh", "Rajesh Kumar", "person", "pass"),              # word order
+        ("Rajesh Kumaar", "RAJESH KUMAR", "person", "pass"),             # OCR / typing typo
+        ("rajesh", "RAJESH KUMAR", "person", "warn"),                    # first name only is not proof
+        ("Rajesh Kumar", "R. Kumar", "person", "warn"),
+        ("nivesh", "RAJESH KUMAR", "person", "fail"),
+        ("Sri Lakshmi Textiles", "SRI LAKSHMI TEXTILES", "business", "pass"),
+        ("M/s Annapurna Foods", "Annapurna Foods", "business", "pass"),
+        ("Lakshmi Textiles", "Sri Lakshmi Textile Mills", "business", "pass"),
+        ("siva textiles", "Sri Lakshmi Textiles", "business", "fail"),   # sharing "Textiles" is not a match
+        ("garage", "Sri Lakshmi Textiles", "business", "fail"),
+    ]
+    for a, b, kind, want in cases:
+        assert name_match(a, b, kind)[0] == want, (a, b, kind, name_match(a, b, kind))
+
+
+def test_documents_of_another_person_are_an_identity_hard_stop():
+    _ensure_samples()
+    fresh_env()
+    r = run_pipeline(make_app(core_docs("clean"), applicant_name="nivesh", business_name="garage", declared_monthly_revenue=250_000))
+    comp, loan = r["out"]["compliance"], r["out"]["loan_structuring"]
+    assert comp["status"] == "NON-COMPLIANT" and comp["identity"]["mismatch"] and len(comp["identity"]["failures"]) >= 3
+    assert loan["recommendation"] == "IDENTITY_MISMATCH" and loan["available"] is False and loan["hard_stop"]
+    assert "suggested_amount" not in loan and "rate_min" not in loan                      # no terms on someone else's documents
+    assert any("own KYC" in c for c in loan["conditions"])
+    assert r["app"]["ai_recommendation"] == "IDENTITY_MISMATCH" and r["app"]["status"] == "AWAITING_DECISION"
+
+
+def test_wrong_business_name_is_a_hard_stop_and_partial_name_is_conditional():
+    _ensure_samples()
+    fresh_env()
+    # right owner, different business: "Siva Textiles" is not "Sri Lakshmi Textiles"
+    r = run_pipeline(make_app(core_docs("clean"), applicant_name="Rajesh Kumar", business_name="Siva Textiles", declared_monthly_revenue=300_000))
+    assert r["out"]["compliance"]["identity"]["mismatch"]
+    assert r["out"]["loan_structuring"]["recommendation"] == "IDENTITY_MISMATCH"
+    # first name only: not a mismatch, but not a clean pass either
+    r = run_pipeline(make_app(core_docs("clean"), applicant_name="rajesh", business_name="Sri Lakshmi Textiles", declared_monthly_revenue=300_000))
+    comp = r["out"]["compliance"]
+    assert not comp["identity"]["mismatch"] and comp["identity"]["partial"] and comp["status"] == "CONDITIONAL"
+    assert r["out"]["loan_structuring"]["recommendation"] == "CONDITIONAL_APPROVE"
+    assert any("full, exact name" in c for c in r["out"]["loan_structuring"]["conditions"])
+
+
+def test_officer_cannot_approve_an_identity_mismatch():
+    _ensure_samples()
+    fresh_env()
+    app_id = make_app(core_docs("clean"), applicant_name="nivesh", business_name="garage", declared_monthly_revenue=250_000)
+    run_pipeline(app_id)
+    from core import db
+    from web.app import create_app
+    app = create_app(); app.config["TESTING"] = True
+    c = app.test_client()
+    t = _csrf(c.get("/login").get_data(as_text=True))
+    c.post("/login", data={"username": "officer", "password": "Officer@123", "csrf_token": t})
+    page = c.get(f"/applications/{app_id}").get_data(as_text=True)
+    t = _csrf(page)
+    r = c.post(f"/applications/{app_id}/decision", data={"csrf_token": t, "decision": "approve", "remarks": "looks fine"}, follow_redirects=True)
+    assert "cannot be approved" in r.get_data(as_text=True)
+    row = db.one("SELECT status, decision FROM applications WHERE id=?", (app_id,))
+    assert row["status"] == "AWAITING_DECISION" and row["decision"] is None
+    assert db.one("SELECT COUNT(*) n FROM activity_log WHERE action='APPROVAL_BLOCKED'")["n"] == 1
+    r = c.post(f"/applications/{app_id}/decision", data={"csrf_token": t, "decision": "reject",
+                                                       "remarks": "KYC, ITR, GST and bank belong to another person"}, follow_redirects=True)
+    assert db.one("SELECT status FROM applications WHERE id=?", (app_id,))["status"] == "REJECTED"
+    pdf = Path(db.one("SELECT report_path FROM applications WHERE id=?", (app_id,))["report_path"]).read_bytes()
+    assert pdf.startswith(b"%PDF")
+
+
 # ---------------------------------------------------------------------------- mail (live local SMTP)
 def _fake_smtp(port, box):
     srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); srv.bind(("127.0.0.1", port)); srv.listen(1)

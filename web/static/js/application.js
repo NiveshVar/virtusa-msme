@@ -162,7 +162,12 @@
   }
 
   function vDoc(o) {
-    const rows = o.documents.map(d => `<tr><td>${esc(d.name)}</td><td>${esc((d.format || '').toUpperCase())}</td><td class="small">${esc(d.method || '')}</td><td>${chip(d.type_label || 'Unclassified', d.type && d.type !== 'unclassified' ? 'ok' : 'warn')}</td><td class="num">${d.confidence != null ? pct(d.confidence) : '—'}</td><td class="num">${d.ocr_confidence ? d.ocr_confidence + '%' : '—'}</td><td class="small muted">${esc((d.warnings || []).join('; ')) || '—'}</td></tr>`).join('');
+    const src = d => d.extraction === 'ai_assisted' ? chip('AI-assisted · validated', 'info') : d.extraction === 'parser' ? chip('Rule-based parser', 'ok') : chip('Not extracted', 'bad');
+    const notes = d => [...((d.review && d.review.required) ? ['Needs human verification: ' + d.review.reasons.join('; ')] : []), ...(d.warnings || [])].join('; ');
+    const rows = o.documents.map(d => `<tr><td>${esc(d.name)}</td><td>${esc((d.format || '').toUpperCase())}</td><td class="small">${esc(d.method || '')}</td><td>${chip(d.type_label || 'Unclassified', d.type && d.type !== 'unclassified' ? 'ok' : 'warn')}</td><td>${src(d)}</td><td class="num">${d.confidence != null ? pct(d.confidence) : '—'}</td><td class="num">${d.ocr_confidence ? d.ocr_confidence + '%' : '—'}</td><td class="small muted">${esc(notes(d)) || '—'}</td></tr>`).join('');
+    const ai = o.ai_fallback || {};
+    const aiLine = `<div class="small muted" style="margin-top:6px">AI fallback: ${ai.enabled ? 'enabled (' + esc(ai.model) + ') – used only when the rule-based parsers fail; identifiers are masked before sending and every value is re-checked against the document.' : 'off – documents the parsers cannot read go to human verification.'}</div>`;
+    const review = (o.needs_review || []).length ? `<div class="callout bad" style="margin-top:14px"><b>Human verification required (${o.needs_review.length})</b> – these documents were not used by the agents:<br>${o.needs_review.map(r => '• ' + esc(r.name) + ': ' + esc(r.reasons.join('; '))).join('<br>')}</div>` : '';
     const c = o.consolidated, b = c.bank || {}, g = c.gst || {}, i = c.itr || {}, k = c.kyc || {};
     const yes = (v, a = 'valid', b2 = 'check failed') => v ? chip(a, 'ok') : chip(b2, 'bad');
     let cards = '';
@@ -172,7 +177,7 @@
     if (k.available) cards += `<div class="sub">KYC</div><div class="kv">${kv('Name', esc(k.name || '—'))}${kv('Date of birth', esc(k.dob || '—'))}${kv('PAN', esc(k.pan || '—') + ' ' + (k.pan ? yes(k.pan_valid, 'format valid', 'invalid') : ''))}${kv('Aadhaar', esc(k.aadhaar_masked || '—') + ' ' + (k.aadhaar_masked ? yes(k.aadhaar_valid, 'checksum valid') : ''))}</div>`;
     const missing = (o.missing_types || []).length ? `<div class="callout" style="margin-top:14px">Not found among the uploads: ${o.missing_types.map(esc).join(', ')}.</div>` : '';
     const sample = (b.sample_transactions || []).length ? `<div class="sub">Document → data: first extracted transactions</div><div class="table-wrap"><table class="t"><thead><tr><th>ID</th><th>Date</th><th>Narration</th><th>Direction</th><th class="num">Amount</th><th class="num">Balance</th></tr></thead><tbody>${b.sample_transactions.map(t => `<tr><td class="mono small">${t.id}</td><td>${t.date}</td><td>${esc(t.description)}</td><td>${chip(t.direction, t.direction === 'credit' ? 'ok' : '')}</td><td class="num">${inr(t.amount, 2)}</td><td class="num">${inr(t.balance, 2)}</td></tr>`).join('')}</tbody></table></div>` : '';
-    return `<div class="sub">Documents read</div><div class="table-wrap"><table class="t"><thead><tr><th>File</th><th>Format</th><th>Read by</th><th>Classified as</th><th class="num">Conf.</th><th class="num">OCR</th><th>Notes</th></tr></thead><tbody>${rows}</tbody></table></div>${missing}${cards}${sample}`;
+    return `${review}<div class="sub">Documents read</div><div class="table-wrap"><table class="t"><thead><tr><th>File</th><th>Format</th><th>Read by</th><th>Classified as</th><th>Extraction</th><th class="num">Conf.</th><th class="num">OCR</th><th>Notes</th></tr></thead><tbody>${rows}</tbody></table></div>${aiLine}${missing}${cards}${sample}`;
   }
 
   function monthChart(series, declared) {
@@ -253,7 +258,9 @@
   }
 
   function vLoan(o) {
-    if (!o.available) return `<div class="callout" style="margin-top:14px">${(o.rationale || []).map(esc).join(' ')}</div>`;
+    if (!o.available) return `<div class="row" style="margin:14px 0">${chip('AI recommendation: ' + o.recommendation_label, o.hard_stop ? 'bad' : 'warn')}</div>
+      <div class="callout ${o.hard_stop ? 'bad' : ''}">${(o.rationale || []).map(esc).join(' ')}</div>
+      ${(o.conditions || []).length ? `<div class="sub">Conditions / open items for the officer</div>${o.conditions.map(r => `<div class="finding"><span>• ${esc(r)}</span></div>`).join('')}` : ''}`;
     const cls = o.recommendation === 'APPROVE' ? 'ok' : o.recommendation === 'REFER_TO_OFFICER' ? 'bad' : 'warn';
     return `<div class="row" style="margin:14px 0">${chip('AI recommendation: ' + o.recommendation_label, cls)}</div>
       <div class="kv">${kv('Requested', inr(o.requested_amount))}${kv('Suggested amount', inr(o.suggested_amount), o.suggested_amount < o.requested_amount ? 'warn' : 'ok')}${kv('Interest-rate range', o.rate_min + '% – ' + o.rate_max + '% p.a.')}${kv('Repayment period', o.tenure_months + ' months')}${kv('EMI estimate', inr(o.emi_min) + ' – ' + inr(o.emi_max))}${kv('DSCR at suggested EMI', o.dscr_at_suggested ? o.dscr_at_suggested.toFixed(2) + '×' : '—')}</div>
@@ -265,7 +272,7 @@
   function viewCam() {
     const cam = S.cam;
     if (!cam) return '<h3>CAM report</h3><div class="muted" style="margin-top:10px">The Credit Appraisal Memorandum is generated once all agents have reported.</div>';
-    const secs = ['AI recommendation', 'Applicant details', 'Business details', 'Financial analysis', 'Fraud investigation findings', 'Risk assessment and DSCR', 'Compliance status', 'Suggested loan structure', 'Evidence references', 'Officer decision block'];
+    const secs = ['AI recommendation', 'Applicant details', 'Business details', 'Financial analysis', 'Fraud investigation findings', 'Risk assessment and DSCR', 'Compliance status', 'Suggested loan structure', 'Document provenance and verification', 'Evidence references', 'Officer decision block'];
     return `<h3>Credit Appraisal Memorandum · ${esc(cam.reference)}</h3><div class="muted small">Generated ${esc(cam.generated_at)} · prepared for ${esc(cam.prepared_for)}</div>
       <div class="kv" style="margin-top:16px">${secs.map((s, i) => kv('Section ' + (i + 1), esc(s))).join('')}</div>
       <div class="row"><a class="btn btn-light btn-sm" target="_blank" href="${root.dataset.reportUrl}">Open PDF</a><a class="btn btn-outline btn-sm" href="${root.dataset.reportUrl}?dl=1">Download</a></div>
@@ -278,12 +285,16 @@
     const awaiting = a.status === 'AWAITING_DECISION';
     box.classList.toggle('hidden', !awaiting);
     const loan = (S.agents.loan_structuring || {}).output, risk = (S.agents.risk_assessment || {}).output;
+    const approveBtn = document.getElementById('btnApprove');
     if (awaiting && loan) {
       const f = risk && (risk.final || risk.current);
-      document.getElementById('recBox').innerHTML = `<div class="callout ${loan.recommendation === 'APPROVE' ? 'info' : ''}"><b>AI recommendation: ${esc(loan.recommendation_label)}</b>` +
-        (f ? `<br>DSCR ${f.dscr.toFixed(2)}× · ${esc(f.risk_category)} risk (${f.risk_score}/100)` : '') +
+      const stop = loan.recommendation === 'IDENTITY_MISMATCH';
+      document.getElementById('recBox').innerHTML = `<div class="callout ${loan.recommendation === 'APPROVE' ? 'info' : stop ? 'bad' : ''}"><b>AI recommendation: ${esc(loan.recommendation_label)}</b>` +
+        (stop ? '<br>Hard stop: approval is disabled. Reject the case, or request the applicant\'s own documents and re-run.'
+              : (f ? `<br>DSCR ${f.dscr.toFixed(2)}× · ${esc(f.risk_category)} risk (${f.risk_score}/100)` : '')) +
         (loan.available ? `<br>Indicative: ${inr(loan.suggested_amount)} @ ${loan.rate_min}–${loan.rate_max}% · ${loan.tenure_months} months · EMI ≈ ${inr(loan.emi_mid)}` : '') +
-        (loan.conditions.length ? `<br>${loan.conditions.slice(0, 3).map(c => '• ' + esc(c)).join('<br>')}` : '') + '</div>';
+        ((loan.conditions || []).length ? `<br>${loan.conditions.map(c => '• ' + esc(c)).join('<br>')}` : '') + '</div>';
+      if (approveBtn) approveBtn.classList.toggle('hidden', stop);
     }
     const em = document.getElementById('emailBox');
     if (em) em.innerHTML = a.email_status === 'sent' ? `<span style="color:var(--green)">✓ Report e-mailed to ${esc(a.officer_email)}.</span> ${esc(a.email_detail)}` : a.email_status === 'queued_outbox' ? `<span style="color:var(--amber)">E-mail not sent – SMTP not configured.</span> ${esc(a.email_detail)}` : a.email_status === 'failed' ? `<span style="color:var(--red)">E-mail failed.</span> ${esc(a.email_detail)}` : '';

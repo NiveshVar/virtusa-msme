@@ -350,6 +350,12 @@ def create_app() -> Flask:
         remarks = (request.form.get("remarks") or "").strip()
         if choice not in DECISIONS:
             abort(400, "Unknown decision.")
+        if choice == "approve" and a["ai_recommendation"] == "IDENTITY_MISMATCH":
+            activity_log.log("APPROVAL_BLOCKED", g.user["username"], app_id,
+                             "Approve refused: documents do not match the applicant (identity mismatch)")
+            flash("This case cannot be approved: the documents do not match the applicant. "
+                  "Reject it, or request the applicant's own documents and re-run.", "error")
+            return redirect(url_for("view_application", app_id=app_id))
         if choice in ("reject", "request_documents") and len(remarks) < 5:
             flash("Please record the reason (remarks) for rejecting or requesting documents.", "error")
             return redirect(url_for("view_application", app_id=app_id))

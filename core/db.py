@@ -106,6 +106,25 @@ CREATE TABLE IF NOT EXISTS activity_log(
   details TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_activity_ts ON activity_log(ts);
+-- Every LLM extraction request (audit) and its validated-or-not answer (cache). Holds only the MASKED
+-- answer; the raw document text and the pseudonym map are never stored here.
+CREATE TABLE IF NOT EXISTS llm_extractions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cache_key TEXT NOT NULL,
+  application_id INTEGER,
+  document_id INTEGER,
+  provider TEXT NOT NULL,
+  model TEXT,
+  prompt_version TEXT NOT NULL,
+  input_chars INTEGER,
+  masked_summary TEXT,
+  status TEXT NOT NULL,
+  error TEXT,
+  response_json TEXT,
+  usage_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_llm_cache ON llm_extractions(cache_key, status);
 """
 
 

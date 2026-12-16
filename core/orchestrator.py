@@ -122,6 +122,22 @@ def _execute(run: Run, key: str, phase: str, **kwargs) -> AgentResult:
     return res
 
 
+def _log_extraction_audit(run: Run, doc_out: dict) -> None:
+    """Audit trail for the hybrid extraction: every AI call and every document left for a human.
+    Only metadata is logged (model, sizes, masking counts, reasons) – never document content."""
+    for d in doc_out.get("documents", []):
+        info = d.get("llm") or {}
+        if info.get("attempted"):
+            action = "LLM_EXTRACTION_ACCEPTED" if info.get("accepted") else "LLM_EXTRACTION_REJECTED"
+            detail = (f"{d['name']}: {info.get('model')} · {info.get('input_chars', 0):,} masked chars · masked {info.get('masked_summary')}"
+                      + (" · cached answer" if info.get("cached") else ""))
+            if not info.get("accepted") and info.get("reasons"):
+                detail += " · " + info["reasons"][0]
+            activity_log.log(action, run.user, run.app_id, detail)
+        if (d.get("review") or {}).get("required"):
+            activity_log.log("DOCUMENT_NEEDS_REVIEW", run.user, run.app_id, f"{d['name']}: " + "; ".join(d["review"]["reasons"]))
+
+
 def start(app_id: int, user: str, delay: float | None = None, wait: bool = False) -> bool:
     """Kick off underwriting in a background thread. Returns False if already running."""
     with _GUARD:
@@ -155,6 +171,7 @@ def _pipeline(run: Run) -> None:
         run.a2a("orchestrator", "document_intelligence", "task_request", "Read, classify and extract all submitted documents")
         res = _execute(run, "document_intelligence", "Reading documents")
         run.a2a("document_intelligence", "orchestrator", "response", res.summary)
+        _log_extraction_audit(run, res.data or {})
 
         # 2 ─ financial ‖ compliance (independent)
         run.a2a("orchestrator", "financial_analysis", "task_request", "Analyse revenue, expenses and consistency", {"inputs": "bank, GST, ITR, application"})

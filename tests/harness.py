@@ -13,10 +13,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 
-def fresh_env():
+def fresh_env(llm_provider: str = "none"):
     d = tempfile.mkdtemp(prefix="uw_test_")
     os.environ["UW_DATA_DIR"] = d
     os.environ["UW_STEP_DELAY"] = "0"
+    os.environ["LLM_PROVIDER"] = llm_provider      # tests never reach a real LLM unless they say so
     for m in [m for m in sys.modules if m == "config" or m.startswith(("core", "agents", "web"))]:
         del sys.modules[m]
     import config  # noqa

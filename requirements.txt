@@ -9,5 +9,6 @@ openpyxl
 pytesseract
 Pillow
 reportlab
+anthropic>=2.16   # optional: only used when LLM_PROVIDER=anthropic
 waitress        # optional production server
 # System tools: Tesseract OCR (tesseract-ocr), LibreOffice (only for legacy .doc/.xls/.rtf/.odt)

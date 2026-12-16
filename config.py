@@ -66,6 +66,33 @@ POLICY = {
     "risk_amount_cap": {"Low": 1.0, "Medium": 1.0, "High": 0.6},   # share of the request a risk grade may support
 }
 
+# ---- optional LLM fallback for document extraction -------------------------
+# Python parsers always run first. Only when they cannot extract a document is masked text sent to the
+# LLM, and its answer is accepted only after Python re-validates every value against the document.
+# One API key serves the whole system. LLM_PROVIDER=none (default) keeps the desk fully offline:
+# unextractable documents then go straight to human verification.
+#   anthropic → Claude (production; ANTHROPIC_API_KEY)   groq → Groq free tier (testing; GROQ_API_KEY)
+#   xai → Grok (XAI_API_KEY)
+_LLM_PROVIDER = os.getenv("LLM_PROVIDER", "none").strip().lower()
+_LLM_DEFAULT_MODEL = {"anthropic": "claude-haiku-5-5", "xai": "grok-4.3", "groq": "openai/gpt-oss-120b"}
+LLM = {
+    "provider": _LLM_PROVIDER,                                           # none | anthropic | groq | xai
+    "model": (os.getenv("LLM_MODEL") or _LLM_DEFAULT_MODEL.get(_LLM_PROVIDER, "")).strip(),
+    "effort": os.getenv("LLM_EFFORT", "medium").strip().lower(),        # Claude only: low | medium | high ("" = model default)
+    "api_key": os.getenv("ANTHROPIC_API_KEY", "").strip(),               # empty → Anthropic SDK resolves credentials itself
+    "xai_api_key": os.getenv("XAI_API_KEY", "").strip(),
+    "xai_base_url": os.getenv("XAI_BASE_URL", "https://api.x.ai/v1").rstrip("/"),
+    "groq_api_key": os.getenv("GROQ_API_KEY", "").strip(),
+    "groq_base_url": os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/"),
+    # Groq's free tier caps tokens per minute (8K for gpt-oss) and counts part of the output reservation,
+    # so the defaults are sized to fit a ~100-row statement. Raise them on a paid Groq tier.
+    "groq_max_output_tokens": int(os.getenv("GROQ_MAX_OUTPUT_TOKENS", "9000")),
+    "groq_reasoning_effort": os.getenv("GROQ_REASONING_EFFORT", "low").strip().lower(),   # gpt-oss: low | medium | high
+    "timeout": float(os.getenv("LLM_TIMEOUT", "300")),
+    "max_output_tokens": int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "64000")),
+    "max_input_chars": int(os.getenv("LLM_MAX_INPUT_CHARS", "150000")),  # larger documents are never truncated: they go to a human
+}
+
 # ---- mail -----------------------------------------------------------------
 SMTP = {
     "host": os.getenv("SMTP_HOST", ""),

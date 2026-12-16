@@ -19,7 +19,9 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agents import llm_fallback
 from agents.base import AgentContext, AgentResult, BaseAgent
+from core import llm
 from core.utils import month_key, parse_amount, parse_date
 from core.validators import AADHAAR_RE, GSTIN_RE, PAN_RE, valid_aadhaar, valid_gstin, valid_pan
 
@@ -100,6 +102,11 @@ class Extraction:
 def _ocr_image(img, warnings: list[str]) -> tuple[str, float | None]:
     import pytesseract
     from PIL import ImageOps
+
+    if not shutil.which(pytesseract.pytesseract.tesseract_cmd):   # Windows installer does not add itself to PATH
+        win = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+        if win.exists():
+            pytesseract.pytesseract.tesseract_cmd = str(win)
 
     g = ImageOps.grayscale(img)
     if min(g.size) < 1400:
@@ -557,18 +564,51 @@ def parse_kyc(text: str) -> dict:
 # --------------------------------------------------------------------------------------
 # The agent
 # --------------------------------------------------------------------------------------
+def parse_by_type(dtype: str, text: str, source: str) -> dict | None:
+    return {"bank_statement": lambda: parse_bank_statement(text, source), "gst_return": lambda: parse_gst(text),
+            "itr": lambda: parse_itr(text), "kyc": lambda: parse_kyc(text)}.get(dtype, lambda: None)()
+
+
+def extraction_gap(dtype: str, parsed: dict | None) -> str | None:
+    """Why the Python parsers failed to extract a document, or None when they succeeded.
+
+    A bank statement whose rows were read but whose running balance does NOT reconcile is deliberately
+    not a gap: that is a tampering signal for the Compliance / Fraud agents, never something to 're-read'."""
+    if dtype == "unclassified" or parsed is None:
+        return "the document type could not be recognised"
+    if dtype == "bank_statement" and not parsed["transactions"]:
+        return "no transaction rows could be read"
+    if dtype == "gst_return" and not parsed["monthly_turnover"] and not parsed["annual_turnover"]:
+        return "no turnover figures could be read"
+    if dtype == "itr" and all(parsed.get(k) is None for k in ("turnover", "total_income", "gross_total_income")):
+        return "no income or turnover figures could be read"
+    if dtype == "kyc" and not (parsed.get("pan") or parsed.get("aadhaar_masked") or parsed.get("name")):
+        return "no identity fields could be read"
+    return None
+
+
 class DocumentIntelligenceAgent(BaseAgent):
     key = "document_intelligence"
     name = "Document Intelligence Agent"
-    model = "OCR · Tesseract + pdfplumber + NER rules"
+    model = "OCR · Tesseract + pdfplumber + NER rules · validated LLM fallback"
     description = "Reads any uploaded format, classifies each document and extracts structured data."
 
     def run(self, ctx: AgentContext, **kw) -> AgentResult:
-        docs_out, bank_parts, gst_parts, itr_parts, kyc_parts = [], [], [], [], []
+        docs_out = []
+        parts: dict[str, list] = {"bank_statement": [], "gst_return": [], "itr": [], "kyc": []}
         warnings_all: list[str] = []
+        ai = llm.describe()
+        ctx.trace("AI fallback: " + (f"enabled ({ai['model']}) – used only when the rule-based parsers fail" if ai["enabled"]
+                                     else "off – documents the parsers cannot read go to human verification"))
         for d in ctx.documents:
             path = Path(d["stored_path"])
-            rec = {"id": d["id"], "name": d["original_name"], "size": d["size"], "warnings": []}
+            rec = {"id": d["id"], "name": d["original_name"], "size": d["size"], "warnings": [],
+                   "extraction": "none", "review": {"required": False, "reasons": []}, "llm": None}
+
+            def needs_review(reason: str, rec=rec) -> None:
+                rec["review"]["required"] = True
+                rec["review"]["reasons"].append(reason)
+
             ctx.trace(f"Opening {d['original_name']}")
             try:
                 fmt = detect_format(path)
@@ -581,30 +621,53 @@ class DocumentIntelligenceAgent(BaseAgent):
                 if len(text.strip()) < 30:
                     rec.update(type="unclassified", confidence=0.0)
                     rec["warnings"].append("No readable text could be extracted")
-                    docs_out.append(rec)
-                    continue
-                dtype, conf, _ = classify(text)
-                rec.update(type=dtype, type_label=DOC_LABELS[dtype], confidence=conf)
-                ctx.trace(f"{d['original_name']}: {fmt.upper()} via {ex.method} → {DOC_LABELS[dtype]} (confidence {conf:.0%})")
-                if dtype == "bank_statement":
-                    b = parse_bank_statement(text, d["original_name"])
-                    rec["fields"] = {k: v for k, v in b.items() if k != "transactions"}
-                    rec["fields"]["transaction_rows"] = len(b["transactions"])
-                    if not b["transactions"]:
-                        rec["warnings"].append("No transaction rows could be parsed")
-                    bank_parts.append(b)
-                elif dtype == "gst_return":
-                    g = parse_gst(text); rec["fields"] = g; gst_parts.append(g)
-                elif dtype == "itr":
-                    i = parse_itr(text); rec["fields"] = i; itr_parts.append(i)
-                elif dtype == "kyc":
-                    k = parse_kyc(text); rec["fields"] = k; kyc_parts.append(k)
+                    needs_review("no readable text could be extracted (blank page or unreadable scan)")
+                else:
+                    dtype, conf, _ = classify(text)
+                    rec.update(type=dtype, type_label=DOC_LABELS[dtype], confidence=conf)
+                    ctx.trace(f"{d['original_name']}: {fmt.upper()} via {ex.method} → {DOC_LABELS[dtype]} (confidence {conf:.0%})")
+                    parsed = parse_by_type(dtype, text, d["original_name"])
+                    gap = extraction_gap(dtype, parsed)
+                    if gap is None:
+                        rec["extraction"] = "parser"
+                    elif dtype == "kyc":
+                        ctx.trace(f"{d['original_name']}: {gap}; KYC documents are never sent to the AI")
+                        needs_review(f"KYC: {gap}; identity documents are never sent to the AI – verify manually")
+                        parsed = None
+                    else:
+                        ctx.trace(f"{d['original_name']}: rule-based parser – {gap}")
+                        outcome = llm_fallback.run(text, dtype, gap, parsed, ctx.app, d)
+                        rec["llm"] = outcome.as_record()
+                        if outcome.attempted:
+                            ctx.trace(f"{d['original_name']}: masked ({outcome.meta.get('masked_summary')}) and sent "
+                                      f"{outcome.meta.get('input_chars', 0):,} characters to {outcome.meta.get('model')}"
+                                      + (" [cached answer]" if outcome.meta.get("cached") else ""))
+                        if outcome.accepted:
+                            dtype, parsed = outcome.doc_type, outcome.parsed
+                            rec.update(type=dtype, type_label=DOC_LABELS[dtype], extraction="ai_assisted")
+                            ctx.trace(f"{d['original_name']}: AI answer accepted – every value found in the document and validated")
+                        else:
+                            parsed = None
+                            for r in outcome.reasons:
+                                needs_review(r)
+                            if rec["type"] != "unclassified":
+                                needs_review(f"rule-based parser: {gap}")
+                            ctx.trace(f"{d['original_name']}: not extracted → human verification ({outcome.reasons[0] if outcome.reasons else gap})")
+                    if parsed is not None:
+                        if dtype == "bank_statement":
+                            rec["fields"] = {k: v for k, v in parsed.items() if k != "transactions"}
+                            rec["fields"]["transaction_rows"] = len(parsed["transactions"])
+                        else:
+                            rec["fields"] = parsed
+                        parts[dtype].append(parsed)
             except Exception as e:
-                rec.update(type="unclassified", type_label=DOC_LABELS["unclassified"], confidence=0.0)
+                rec.update(type="unclassified", type_label=DOC_LABELS["unclassified"], confidence=0.0, extraction="none")
                 rec["warnings"].append(f"Could not process: {e}")
+                needs_review(f"the file could not be processed ({e})")
                 ctx.trace(f"{d['original_name']}: FAILED – {e}")
             rec.setdefault("type_label", DOC_LABELS.get(rec.get("type", "unclassified")))
             docs_out.append(rec)
+        bank_parts, gst_parts, itr_parts, kyc_parts = (parts[k] for k in ("bank_statement", "gst_return", "itr", "kyc"))
 
         # duplicates by content hash
         seen: dict[str, str] = {}
@@ -621,21 +684,30 @@ class DocumentIntelligenceAgent(BaseAgent):
             "itr": self._merge_itr(itr_parts),
             "kyc": self._merge_kyc(kyc_parts),
         }
-        present = {r.get("type") for r in docs_out}
+        present = {r.get("type") for r in docs_out if r["extraction"] in ("parser", "ai_assisted")}
         missing = [t for t in ("bank_statement", "gst_return", "itr", "kyc") if t not in present]
         for r in docs_out:
             warnings_all += [f"{r['name']}: {w}" for w in r["warnings"]]
         bank = consolidated["bank"]
+        review = [r for r in docs_out if r["review"]["required"]]
+        ai_used = [r for r in docs_out if r["extraction"] == "ai_assisted"]
+        for r in review:
+            warnings_all.append(f"{r['name']}: needs human verification – " + "; ".join(r["review"]["reasons"]))
         summary = (f"{len(docs_out)} document(s) read · "
                    f"{bank.get('transaction_count', 0)} transactions extracted · "
-                   f"missing: {', '.join(missing) if missing else 'none'}")
+                   f"missing: {', '.join(missing) if missing else 'none'}"
+                   + (f" · {len(ai_used)} AI-assisted" if ai_used else "")
+                   + (f" · {len(review)} need human verification" if review else ""))
         status = "ok" if not missing and not warnings_all else "degraded"
         ev = []
         for r in docs_out:
-            if r.get("type") not in (None, "unclassified"):
-                ev.append({"ref": f"DOC-{r['id']}", "doc": r["name"], "note": f"{r['type_label']} ({r['format'].upper()}, {r['method']})"})
+            if r["extraction"] in ("parser", "ai_assisted"):
+                how = "AI-assisted extraction, validated against the document" if r["extraction"] == "ai_assisted" else r["method"]
+                ev.append({"ref": f"DOC-{r['id']}", "doc": r["name"], "note": f"{r['type_label']} ({r['format'].upper()}, {how})"})
         return AgentResult(data={"documents": docs_out, "consolidated": consolidated, "missing_types": missing,
-                                 "warnings": warnings_all}, summary=summary, status=status, evidence=ev)
+                                 "warnings": warnings_all, "ai_fallback": ai,
+                                 "needs_review": [{"id": r["id"], "name": r["name"], "reasons": r["review"]["reasons"]} for r in review]},
+                           summary=summary, status=status, evidence=ev)
 
     # ---- consolidation ---------------------------------------------------------------
     def _merge_bank(self, parts: list[dict], ctx: AgentContext) -> dict:

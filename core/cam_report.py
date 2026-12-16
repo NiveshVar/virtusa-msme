@@ -65,6 +65,11 @@ def build_cam(app: dict, results: dict, officer: dict, docs: list[dict], evidenc
         "financial": fin if fin.get("available") else {"available": False},
         "fraud": fr, "risk": {"preliminary": prelim, "final": final}, "compliance": comp, "loan": loan,
         "evidence": evidence,
+        "documents": [{"name": d.get("name"), "type": d.get("type_label") or "Unclassified",
+                       "extraction": {"parser": "Rule-based parser", "ai_assisted": "AI-assisted (validated)"}.get(d.get("extraction"), "Not extracted"),
+                       "review": (d.get("review") or {}).get("required", False),
+                       "reasons": (d.get("review") or {}).get("reasons", [])} for d in doc.get("documents", [])],
+        "ai_fallback": doc.get("ai_fallback") or {"enabled": False},
         "recommendation": {"code": loan.get("recommendation"), "label": loan.get("recommendation_label"),
                            "rationale": loan.get("rationale", []), "conditions": loan.get("conditions", [])},
     }
@@ -109,6 +114,14 @@ def render_pdf(cam: dict, path: Path) -> Path:
     S += [Spacer(1, 4), banner]
 
     rec = cam["recommendation"]
+    if rec.get("code") == "IDENTITY_MISMATCH":
+        stop = Table([[P("IDENTITY MISMATCH – HARD STOP. The names / PAN on the submitted documents do not match the applicant. "
+                         "The financial, fraud and risk sections below describe the owner of those documents, not this applicant. "
+                         "No loan terms were calculated and the case cannot be approved until the applicant's own documents are run.",
+                         ParagraphStyle("st", parent=cell, textColor=colors.white))]], colWidths=[168 * mm])
+        stop.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#b42318")),
+                                  ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+        S += [Spacer(1, 4), stop]
     S.append(Paragraph("1. AI recommendation", h2))
     S.append(kv([("Recommendation", rec.get("label") or "—")] +
                 [("Rationale", " ".join(rec.get("rationale", [])) or "—")] +
@@ -189,10 +202,22 @@ def render_pdf(cam: dict, path: Path) -> Path:
                      ("Tenure", f"{loan['tenure_months']} months"),
                      ("EMI estimate", f"{_m(loan['emi_min'])} – {_m(loan['emi_max'])}"),
                      ("DSCR at suggested EMI", f"{loan['dscr_at_suggested']:.2f}×" if loan.get("dscr_at_suggested") else "—")]))
+    elif rec.get("code") == "IDENTITY_MISMATCH":
+        S.append(P("Not calculated: the documents do not match the applicant (identity mismatch)."))
     else:
         S.append(P("Loan structure could not be derived from verified financials."))
 
-    S.append(Paragraph("9. Evidence references", h2))
+    S.append(Paragraph("9. Document provenance and verification", h2))
+    ai = cam.get("ai_fallback") or {}
+    S.append(P("AI fallback: " + (f"enabled ({ai.get('model')}). Used only for documents the rule-based parsers could not read; "
+                                  "identifiers were masked before sending and every value was re-validated against the document."
+                                  if ai.get("enabled") else "off. Documents the rule-based parsers could not read are left for human verification."), small))
+    docs_rows = [[d["name"], d["type"], d["extraction"], ("NEEDS HUMAN VERIFICATION: " + "; ".join(d["reasons"])) if d["review"] else "OK"]
+                 for d in cam.get("documents", [])]
+    if docs_rows:
+        S.append(grid(["File", "Read as", "Extraction", "Verification"], docs_rows, [44 * mm, 28 * mm, 34 * mm, 62 * mm]))
+
+    S.append(Paragraph("10. Evidence references", h2))
     S.append(grid(["Ref", "Source document", "Note"], [[e["ref"], e["doc"], e["note"]] for e in cam["evidence"][:40]],
                   [22 * mm, 52 * mm, 94 * mm]))
 
@@ -226,11 +251,13 @@ def email_bodies(app: dict, cam: dict, url: str) -> tuple[str, str]:
         f"Requested : {_m(app['loan_amount'])} over {app['tenure_months']} months",
         f"AI recommendation : {rec.get('label')}",
     ]
-    if risk:
+    if rec.get("code") == "IDENTITY_MISMATCH":
+        lines.append("HARD STOP : the documents do not match the applicant – no loan terms calculated; approval is disabled")
+    elif risk:
         lines.append(f"DSCR (recalculated) : {risk['dscr']:.2f}x · risk {risk['risk_category']} ({risk['risk_score']}/100)")
     if loan.get("available"):
         lines.append(f"Indicative structure : {_m(loan['suggested_amount'])} @ {loan['rate_min']}–{loan['rate_max']}% for {loan['tenure_months']} months")
-    for c in rec.get("conditions", [])[:6]:
+    for c in rec.get("conditions", []):
         lines.append(f"  - {c}")
     lines += ["", "The AI agents only recommend and supply evidence. The decision is yours.", f"Open the case: {url}", "The full CAM is attached as PDF."]
     text = "\n".join(lines)
