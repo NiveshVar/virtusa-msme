@@ -10,21 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-
-def load_dotenv(path: Path) -> None:
-    """Minimal .env reader (KEY=VALUE, '#' comments). Real environment variables always win.
-    Only run.py loads it, so the test-suite never picks up a developer's API key by accident."""
-    if not path.exists():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        value = value.split(" #", 1)[0].split("	#", 1)[0].strip().strip('"').strip("'")
-        if value:                        # an empty KEY= line must not shadow other credential sources
-            os.environ.setdefault(key.strip(), value)
-
+from core.envfile import load_dotenv  # noqa: E402  (must run before config is imported)
 
 load_dotenv(ROOT / ".env")
 
@@ -38,6 +24,11 @@ if __name__ == "__main__":
     from core import llm  # noqa: E402
     ai = llm.describe()
     print("  AI document fallback: " + (f"ON ({ai['model']}) – masked text only, every value re-validated" if ai["enabled"] else "OFF (LLM_PROVIDER=none) – fully offline"))
+    import config  # noqa: E402
+    from core import antivirus  # noqa: E402
+    print(f"  Virus scan: {antivirus.describe()}")
+    print(f"  Document sandbox: {'ON' if config.SANDBOX['enabled'] else 'OFF (UW_SANDBOX=0)'} · data at rest: encrypted · "
+          f"retention {config.RETENTION_DAYS or 'off'} day(s) · two-factor sign-in {'mandatory' if config.SECURITY['enforce_mfa'] else 'optional'}")
     print("  Demo logins:  officer / Officer@123   ·   analyst / Analyst@123   (override with UW_OFFICER_PASSWORD / UW_ANALYST_PASSWORD)\n")
     try:
         from waitress import serve

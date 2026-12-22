@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import ico %}
+{% block title %}Verify sign-in{% endblock %}
+{% block nav %}
+<header class="nav"><a class="brand" href="{{ url_for('login') }}">Underwriting Desk</a></header>
+{% endblock %}
+{% block content %}
+<div class="page" style="max-width:460px;margin:40px auto">
+  <form class="hero-card glass" style="position:static;width:auto" method="post" action="{{ url_for('login_mfa') }}" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="top"><div class="icon-box">{{ ico('lock') }}</div></div>
+    <div class="h3">Two-factor sign-in</div>
+    <div class="muted small">{{ who }}, enter the 6-digit code shown in your authenticator app.</div>
+    <label class="f" for="code">Authenticator code</label>
+    <input class="in" id="code" name="code" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" autocomplete="one-time-code" autofocus required>
+    <button class="btn btn-light" style="width:100%;justify-content:center;margin-top:18px">Verify {{ ico('arrow',16) }}</button>
+    <div class="muted small" style="margin-top:12px"><a href="{{ url_for('login') }}">Use a different account</a></div>
+  </form>
+</div>
+{% endblock %}

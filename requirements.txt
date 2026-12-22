@@ -9,6 +9,9 @@ openpyxl
 pytesseract
 Pillow
 reportlab
+cryptography>=42   # encryption at rest (Fernet / AES) and the audit-log HMAC chain
 anthropic>=2.16   # optional: only used when LLM_PROVIDER=anthropic
 waitress        # optional production server
-# System tools: Tesseract OCR (tesseract-ocr), LibreOffice (only for legacy .doc/.xls/.rtf/.odt)
+# System tools: Tesseract OCR (tesseract-ocr), LibreOffice (only for legacy .doc/.xls/.rtf/.odt),
+#               ClamAV (clamd) for virus scanning of uploads – required in production (UW_AV_REQUIRED=1)
+# Dependency audit:  pip install pip-audit && pip-audit -r requirements.txt

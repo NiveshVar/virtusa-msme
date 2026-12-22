@@ -5,6 +5,10 @@
 <div class="page">
   <div class="page-head"><div><div class="eyebrow">Audit trail</div><h1 class="display" style="font-size:clamp(38px,5vw,60px);margin-bottom:0">Activity log</h1></div>
     <a class="btn btn-outline" href="{{ url_for('activity_csv', **f) }}">Export CSV {{ ico('arrow',16) }}</a></div>
+  <div class="flash {{ 'ok' if chain.ok else 'error' }}" style="margin-bottom:14px">
+    {% if chain.ok %}Audit trail verified: {{ chain.entries }} entries, each sealed to the one before it – nothing has been altered or removed.
+    {% else %}AUDIT TRAIL INTEGRITY FAILURE: {{ chain.reason }}. Report this to the security team.{% endif %}
+    <span class="muted small">Showing branch {{ branch }} only.</span></div>
   <form class="filters" method="get">
     <select class="in" name="app"><option value="">All applications</option>{% for a in apps %}<option value="{{ a.id }}" {{ 'selected' if f.get('app')|string==a.id|string }}>{{ a.ref }}</option>{% endfor %}</select>
     <select class="in" name="user"><option value="">All users</option>{% for u in users %}<option {{ 'selected' if f.get('user')==u }}>{{ u }}</option>{% endfor %}</select>
@@ -17,7 +21,7 @@
     <tbody>
     {% for r in rows %}
       <tr><td class="muted small" style="white-space:nowrap">{{ r.ts|dt }}</td><td>{{ r.username }}</td>
-        <td><span class="chip {{ 'bad' if 'ERROR' in r.action or 'FAILED' in r.action or 'BLOCKED' in r.action else 'ok' if r.action in ('EMAIL_SENT','CAM_GENERATED','OFFICER_DECISION') else 'warn' if r.action=='EMAIL_QUEUED_OUTBOX' else 'info' if r.action.startswith(('A2A','AGENT')) else '' }}">{{ r.action }}</span></td>
+        <td><span class="chip {{ 'bad' if 'ERROR' in r.action or 'FAILED' in r.action or 'BLOCKED' in r.action or 'DENIED' in r.action or 'REJECTED' in r.action else 'ok' if r.action in ('EMAIL_SENT','CAM_GENERATED','OFFICER_DECISION') else 'warn' if r.action=='EMAIL_QUEUED_OUTBOX' else 'info' if r.action.startswith(('A2A','AGENT')) else '' }}">{{ r.action }}</span></td>
         <td class="mono small">{% if r.application_id %}<a href="{{ url_for('view_application', app_id=r.application_id) }}">{{ r.app_ref }}</a>{% else %}—{% endif %}</td>
         <td class="small" style="max-width:640px;word-break:break-word">{{ r.details }}</td></tr>
     {% else %}

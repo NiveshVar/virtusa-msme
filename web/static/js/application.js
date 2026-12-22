@@ -204,7 +204,18 @@
     return `<div class="kv">${kv('Declared revenue / month', inr(o.declared_monthly))}${kv('Bank recurring credits / month', inr(o.bank.recurring_credits_monthly), cls)}${kv('Bank gross business credits / month', inr(o.bank.gross_business_credits_monthly))}${kv('GST turnover / month', inr(o.gst.monthly_turnover))}${kv('Declared vs bank gap', pct(v.declared_vs_bank), cls)}${kv('GST vs bank gap', pct(v.gst_vs_bank))}${kv('Operating outflow / month', inr(o.operating_outflow_monthly))}${kv('EMI-like debits / month', inr(o.emi_detected_monthly))}${kv('Average / minimum balance', inr(o.avg_balance) + ' / ' + inr(o.min_balance))}${kv('Returned instruments', o.bounces)}${kv('Revenue volatility (CV)', o.revenue_cv)}</div>
       <div class="sub">Monthly credits vs declared revenue</div>${monthChart(o.monthly, o.declared_monthly)}
       <div class="sub">Findings</div>${o.findings.map(f => `<div class="finding">${chip(f.severity, sevCls(f.severity))}<span>${esc(f.text)}</span></div>`).join('')}
+      ${emiTable(o.emi_check)}
       <div class="sub">Average monthly expenses by category</div><div class="table-wrap"><table class="t"><tbody>${exp}</tbody></table></div>`;
+  }
+
+  function emiTable(ec) {
+    if (!ec) return '';
+    const label = {match: ['Matches the form', 'ok'], undeclared: ['Undeclared EMI found', 'bad'], not_found: ['Declared EMI not seen', 'warn'],
+                   partial: ['Only part of declared EMI seen', 'warn'], none: ['No existing loans', 'ok']}[ec.status] || [ec.status, ''];
+    const rows = ec.obligations.map(e => `<tr><td>${esc(e.lender)}</td><td class="num">${inr(e.monthly_amount)}</td><td>${e.months_paid} of ${e.months_in_statement}</td><td>${e.regular ? chip('regular', 'ok') : chip(e.running ? 'irregular' : 'one-off', 'warn')}${e.missed_months.length ? ' missed ' + esc(e.missed_months.join(', ')) : ''}</td></tr>`).join('');
+    return `<div class="sub">Existing EMIs: form vs bank statement ${chip(label[0], label[1])}</div>
+      <div class="kv">${kv('Declared on form / month', inr(ec.declared))}${kv('Seen in statement / month', inr(ec.detected_monthly), label[1])}</div>
+      ${rows ? `<div class="table-wrap"><table class="t"><thead><tr><th>Lender</th><th>EMI / month</th><th>Months paid</th><th>Pattern</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`;
   }
 
   function scatter(monitor) {

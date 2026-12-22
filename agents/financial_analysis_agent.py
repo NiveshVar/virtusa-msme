@@ -32,6 +32,54 @@ DEBIT_CATEGORIES = [
 BOUNCE = re.compile(r"\b(return|bounce|insufficient|chq\s*ret|dishonou?r|inward\s*ret)\w*\b", re.I)
 
 
+_LENDER_NOISE = {"EMI", "LOAN", "NACH", "ECS", "DR", "CR", "TO", "BY", "TERM", "REPAY", "REPAYMENT", "INSTALMENT",
+                 "INSTALLMENT", "ACH", "DEBIT", "AUTO", "SI", "A/C", "AC", "NO", "REF", "TXN", "MANDATE", "UMRN", "LTD", "LIMITED"}
+
+
+def lender_key(desc: str) -> str:
+    """'EMI HDFC LOAN 000123' -> 'HDFC'; 'NACH-DR CANARA BANK TERM LOAN 004521' -> 'CANARA BANK'."""
+    words = [w for w in re.split(r"[^A-Za-z/]+", desc.upper()) if len(w) > 1 and w not in _LENDER_NOISE]
+    return " ".join(words[:3]) or "UNNAMED LENDER"
+
+
+def analyse_emis(debits: pd.DataFrame, months: list[str], declared: float, bounce_rx) -> dict:
+    """Find each loan being repaid from the statement and check it is paid regularly, then compare with the form.
+
+    A lender counts as a running EMI when it is debited in at least 2 months; its monthly obligation is the median of
+    its monthly totals. Gaps between the first and last payment month are reported as missed instalments."""
+    emi_rows = debits[debits.category == "emi_loan"]
+    obligations, missed = [], []
+    for key, grp in emi_rows.groupby(emi_rows["description"].apply(lender_key)):
+        per_month = grp.groupby("month")["amount"].sum()
+        paid = sorted(per_month.index)
+        amt = float(per_month.median())
+        cv = float(per_month.std(ddof=0) / per_month.mean()) if len(per_month) > 1 and per_month.mean() else 0.0
+        window = [m for m in months if paid[0] <= m <= paid[-1]]
+        gaps = [m for m in window if m not in paid]
+        obligations.append({"lender": key.title(), "monthly_amount": round(amt, 2), "months_paid": len(paid),
+                            "months_in_statement": len(months), "first": paid[0], "last": paid[-1],
+                            "regular": len(paid) >= 2 and cv <= 0.10 and not gaps, "amount_cv": round(cv, 3),
+                            "missed_months": gaps, "running": len(paid) >= 2})
+        missed += [f"{key.title()} {m}" for m in gaps]
+    recurring = sum(o["monthly_amount"] for o in obligations if o["running"])
+    emi_bounces = int(debits["description"].apply(lambda s: bool(bounce_rx.search(s)) and bool(DEBIT_CATEGORIES[0][1].search(s))).sum())
+
+    tol = max(500.0, 0.10 * max(declared, recurring))
+    if declared <= 0 and recurring <= 0:
+        status = "none"
+    elif abs(declared - recurring) <= tol:
+        status = "match"
+    elif recurring > declared:
+        status = "undeclared"            # statement shows more loan repayment than the form admits
+    elif recurring <= 0:
+        status = "not_found"             # form declares an EMI the statement never shows
+    else:
+        status = "partial"               # some, but less than declared
+    return {"status": status, "declared": round(declared, 2), "detected_monthly": round(recurring, 2),
+            "difference": round(recurring - declared, 2), "obligations": obligations, "missed": missed,
+            "emi_bounces": emi_bounces}
+
+
 def categorize_debit(desc: str) -> str:
     for cat, rx in DEBIT_CATEGORIES:
         if rx.search(desc):
@@ -94,7 +142,11 @@ class FinancialAnalysisAgent(BaseAgent):
         debits["large"] = (debits["amount"] > thr_d) & (~debits.category.isin(["emi_loan", "tax_statutory", "payroll"]))
         operating = debits[(~debits.category.isin(["emi_loan", "owner_drawings"])) & (~debits.large)]
         operating_m = operating["amount"].sum() / n_months
-        emi_detected_m = debits[debits.category == "emi_loan"]["amount"].sum() / n_months
+        emi_check = analyse_emis(debits, months, float(app.get("existing_emi") or 0), BOUNCE)
+        emi_detected_m = emi_check["detected_monthly"] or debits[debits.category == "emi_loan"]["amount"].sum() / n_months
+        for o in emi_check["obligations"]:
+            ctx.trace(f"EMI to {o['lender']}: {inr(o['monthly_amount'])}/month, paid {o['months_paid']}/{o['months_in_statement']} month(s)"
+                      + (", regular" if o["regular"] else ", IRREGULAR"))
         expenses = {c: round(debits[debits.category == c]["amount"].sum() / n_months, 2)
                     for c in sorted(debits.category.unique())}
         large_debits = debits[debits.large]
@@ -155,8 +207,31 @@ class FinancialAnalysisAgent(BaseAgent):
             findings.append({"severity": "medium", "text": f"Account went overdrawn (minimum balance {inr(min_bal)})."})
         if not bank["integrity"]["ok"]:
             findings.append({"severity": "high", "text": f"Statement integrity: running balance breaks at {len(bank['integrity']['mismatches'])} row(s) – possible alteration or OCR error."})
-        if app.get("existing_emi") and abs(emi_detected_m - float(app["existing_emi"])) > 0.25 * float(app["existing_emi"]):
-            findings.append({"severity": "low", "text": f"Declared existing EMI {inr(app['existing_emi'])} differs from EMI-like debits seen in the statement ({inr(emi_detected_m)}/month)."})
+        ec = emi_check
+        lenders = ", ".join(f"{o['lender']} {inr(o['monthly_amount'])}" for o in ec["obligations"] if o["running"]) or "none"
+        if ec["status"] == "match" and ec["declared"] > 0:
+            paid = "; ".join(f"{o['lender']} paid {o['months_paid']} of {o['months_in_statement']} months" for o in ec["obligations"] if o["running"])
+            findings.append({"severity": "ok", "text": f"Declared existing EMI {inr(ec['declared'])} matches the statement ({paid})."})
+        elif ec["status"] == "undeclared":
+            findings.append({"severity": "high" if ec["declared"] <= 0 else "medium",
+                             "text": f"Statement shows loan EMIs of {inr(ec['detected_monthly'])}/month ({lenders}) but the form declares "
+                                     f"{inr(ec['declared'])} – {inr(ec['difference'])}/month of borrowing was not declared. "
+                                     f"The higher figure is used for DSCR."})
+        elif ec["status"] == "not_found":
+            findings.append({"severity": "medium",
+                             "text": f"Form declares an existing EMI of {inr(ec['declared'])} but no regular EMI debit appears in this statement – "
+                                     f"it may be paid from another account. The declared figure is used for DSCR."})
+        elif ec["status"] == "partial":
+            findings.append({"severity": "medium",
+                             "text": f"Form declares EMI {inr(ec['declared'])} but the statement shows only {inr(ec['detected_monthly'])}/month "
+                                     f"({lenders}). The declared figure is used for DSCR."})
+        for o in ec["obligations"]:
+            if o["running"] and not o["regular"]:
+                why = (f"missed in {', '.join(o['missed_months'])}" if o["missed_months"]
+                       else f"amount varies month to month (CV {o['amount_cv']:.2f})")
+                findings.append({"severity": "medium", "text": f"EMI to {o['lender']} is irregular – {why}."})
+        if ec["emi_bounces"]:
+            findings.append({"severity": "high", "text": f"{ec['emi_bounces']} EMI / NACH debit(s) returned unpaid – repayment stress on an existing loan."})
 
         large_ids = list(large_credits.index.map(lambda i: bank["transactions"][i]["id"]))
         data = {
@@ -174,7 +249,7 @@ class FinancialAnalysisAgent(BaseAgent):
             "variance": {"declared_vs_bank": var_bank, "declared_vs_gst": var_gst, "gst_vs_bank": var_gst_bank},
             "mismatch": bool(mismatch),
             "monthly": series, "expenses": expenses,
-            "operating_outflow_monthly": round(operating_m, 2), "emi_detected_monthly": round(emi_detected_m, 2),
+            "operating_outflow_monthly": round(operating_m, 2), "emi_detected_monthly": round(emi_detected_m, 2), "emi_check": emi_check,
             "avg_balance": round(avg_bal, 2), "min_balance": round(min_bal, 2), "bounces": bounces,
             "revenue_cv": round(cv, 3), "revenue_trend_per_month": round(slope, 2),
             "statement_integrity_ok": bank["integrity"]["ok"], "findings": findings,

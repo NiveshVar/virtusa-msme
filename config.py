@@ -42,28 +42,83 @@ ALLOWED_EXTENSIONS = {
 }
 MAX_FILE_MB = 20
 MAX_FILES_PER_APPLICATION = 25
+QUARANTINE_DIR = DATA_DIR / "quarantine"          # infected uploads, kept encrypted for the security team
+QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _flag(name: str, default: str) -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+# Structural limits checked before any parser opens a file (see core/extraction.inspect_file)
+FILE_LIMITS = {
+    "max_pdf_pages": int(os.getenv("UW_MAX_PDF_PAGES", "150")),
+    "max_image_pixels": int(os.getenv("UW_MAX_IMAGE_PIXELS", "80000000")),
+    "max_image_frames": int(os.getenv("UW_MAX_IMAGE_FRAMES", "30")),
+    "max_unzipped_mb": int(os.getenv("UW_MAX_UNZIPPED_MB", "150")),
+    "max_zip_entries": int(os.getenv("UW_MAX_ZIP_ENTRIES", "2000")),
+    "max_zip_ratio": int(os.getenv("UW_MAX_ZIP_RATIO", "200")),
+}
+
+# Every untrusted file is parsed in a separate, locked-down worker process (core/sandbox.py)
+SANDBOX = {
+    "enabled": _flag("UW_SANDBOX", "1"),                          # 0 only for debugging
+    "timeout_s": float(os.getenv("UW_SANDBOX_TIMEOUT_S", "120")),  # per document; slower → stopped, human review
+    "mem_mb": int(os.getenv("UW_SANDBOX_MEM_MB", "2048")),         # address-space cap (Linux/macOS)
+}
+
+# Antivirus: ClamAV daemon (clamd) or command-line scanner. mode: auto | clamd | clamscan | off
+AV = {
+    "mode": os.getenv("UW_AV_MODE", "auto").strip().lower(),
+    "required": _flag("UW_AV_REQUIRED", "0"),     # 1 = refuse uploads when no scanner is reachable (set in production)
+    "clamd_host": os.getenv("UW_CLAMD_HOST", "127.0.0.1"),
+    "clamd_port": int(os.getenv("UW_CLAMD_PORT", "3310")),
+    "clamd_socket": os.getenv("UW_CLAMD_SOCKET", ""),            # unix socket path, used instead of host/port if set
+    "clamscan": os.getenv("UW_CLAMSCAN", ""),                    # path to clamdscan / clamscan executable
+    "timeout_s": float(os.getenv("UW_AV_TIMEOUT_S", "120")),
+}
+
+# ---- sign-in, sessions, retention -------------------------------------------
+SECURITY = {
+    "idle_timeout_min": int(os.getenv("UW_IDLE_TIMEOUT_MIN", "30")),     # signed out after this long without activity
+    "session_max_hours": int(os.getenv("UW_SESSION_MAX_HOURS", "8")),
+    "cookie_secure": _flag("UW_COOKIE_SECURE", "0"),                       # 1 when served over HTTPS (adds HSTS)
+    "enforce_mfa": _flag("UW_ENFORCE_MFA", "0"),                           # 1 = every user must set up an authenticator
+    "lockout_attempts": int(os.getenv("UW_LOCKOUT_ATTEMPTS", "5")),
+    "lockout_minutes": int(os.getenv("UW_LOCKOUT_MINUTES", "10")),
+    "mfa_issuer": os.getenv("UW_MFA_ISSUER", "MSME Underwriting Desk"),
+}
+# Documents, CAMs, e-mails and extracted data of DECIDED applications are erased after this many days
+# (python tools/purge_expired.py, run daily). The decision record and the audit log are kept. 0 = never.
+RETENTION_DAYS = int(os.getenv("UW_RETENTION_DAYS", "365"))
+# The CAM holds personal data: by default the e-mail carries only a link to the desk (login required).
+EMAIL_ATTACH_CAM = _flag("UW_EMAIL_ATTACH_CAM", "0")
 
 # ---- demo pacing (seconds between visible stages; 0 disables) -------------
 STEP_DELAY = float(os.getenv("UW_STEP_DELAY", "0.8"))
 
 # ---- ILLUSTRATIVE credit policy -------------------------------------------
+# Where each number comes from (a bank replaces these with its Board-approved credit policy):
+#   [REG]  regulation / official rule        [PRACTICE] common Indian bank / NBFC practice, value chosen by us
+#   [OURS] our own design choice, to be calibrated on the bank's loan history
 POLICY = {
-    "min_vintage_years": 2,
-    "min_dscr": 1.25,
-    "max_loan_amount": 5_000_000,
-    "min_statement_months": 6,
-    "revenue_variance_flag": 0.20,     # declared vs bank-evidenced gap that triggers A2A investigation
-    "large_txn_floor": 100_000,        # amounts below this are never treated as "unusual large"
-    "cash_structuring_band": (40_000, 49_999),
-    "indicative_rate": 12.5,           # used by Risk agent for the proposed-EMI part of DSCR
+    "min_vintage_years": 2,            # [PRACTICE] typical minimum business age in MSME loan schemes
+    "min_dscr": 1.25,                  # [PRACTICE] term-loan DSCR floor; bank policies commonly use 1.2–1.5. Not an RBI number
+    "max_loan_amount": 5_000_000,      # [OURS] demo ceiling for this desk's delegated authority
+    "min_statement_months": 6,         # [PRACTICE] banks usually ask for 6–12 months of statements
+    "revenue_variance_flag": 0.20,     # [OURS] declared vs bank-evidenced gap that triggers A2A investigation
+    "large_txn_floor": 100_000,        # [OURS] amounts below this are never treated as "unusual large"
+    "cash_structuring_band": (40_000, 49_999),   # [REG] Income-tax Rule 114B: PAN is mandatory for cash deposits above ₹50,000
+    "indicative_rate": 12.5,           # [OURS] used by Risk agent for the proposed-EMI part of DSCR
     "default_tenure_months": 60,
-    "rate_bands": {                    # annual % by risk category (min, max)
+    "rate_bands": {                    # [OURS] annual % by risk category (min, max). Real pricing: RBI requires floating-rate
+                                       # MSME loans to be linked to an external benchmark (EBLR = repo-linked) + a risk spread
         "Low": (10.5, 11.75),
         "Medium": (12.0, 13.5),
         "High": (14.0, 16.0),
     },
-    "stress_revenue_drop": 0.20,
-    "risk_amount_cap": {"Low": 1.0, "Medium": 1.0, "High": 0.6},   # share of the request a risk grade may support
+    "stress_revenue_drop": 0.20,       # [PRACTICE] sensitivity test; purchases fall with sales, other costs stay fixed
+    "risk_amount_cap": {"Low": 1.0, "Medium": 1.0, "High": 0.6},   # [OURS] share of the request a risk grade may support
 }
 
 # ---- optional LLM fallback for document extraction -------------------------
@@ -111,6 +166,7 @@ SEED_USERS = [
         "full_name": "Credit Officer",
         "email": os.getenv("OFFICER_EMAIL", "officer@example.com"),
         "role": "officer",
+        "branch": os.getenv("UW_OFFICER_BRANCH", "MAIN"),
         "password": os.getenv("UW_OFFICER_PASSWORD", "Officer@123"),
     },
     {
@@ -118,6 +174,7 @@ SEED_USERS = [
         "full_name": "Branch Analyst",
         "email": os.getenv("ANALYST_EMAIL", "analyst@example.com"),
         "role": "analyst",
+        "branch": os.getenv("UW_ANALYST_BRANCH", "MAIN"),
         "password": os.getenv("UW_ANALYST_PASSWORD", "Analyst@123"),
     },
 ]

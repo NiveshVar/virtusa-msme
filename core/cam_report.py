@@ -1,6 +1,7 @@
 """Credit Appraisal Memorandum – structured content + PDF rendering (reportlab)."""
 from __future__ import annotations
 
+import io
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +12,9 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+import config
+from core import crypto
 
 import config
 from core.utils import inr
@@ -143,11 +147,23 @@ def render_pdf(cam: dict, path: Path) -> Path:
             ("Operating outflow / month", _m(fin["operating_outflow_monthly"])),
             ("Average / minimum balance", f"{_m(fin['avg_balance'])} / {_m(fin['min_balance'])}"),
             ("Returned instruments", str(fin["bounces"])),
-        ]))
+        ] + ([("Existing EMI: declared vs statement",
+               f"{_m(fin['emi_check']['declared'])} vs {_m(fin['emi_check']['detected_monthly'])} – "
+               + {"match": "matches", "undeclared": "UNDECLARED EMI FOUND", "not_found": "declared EMI not seen in statement",
+                  "partial": "only part of declared EMI seen", "none": "no existing loans"}.get(fin["emi_check"]["status"], fin["emi_check"]["status"]))]
+             if fin.get("emi_check") else [])))
         S.append(Spacer(1, 4))
         S.append(grid(["Month", "Gross credits", "Recurring credits", "Operating outflow"],
                       [[m["month"], _m(m["gross_credits"]), _m(m["recurring_credits"]), _m(m["operating_outflow"])] for m in fin["monthly"]],
                       [30 * mm, 46 * mm, 46 * mm, 46 * mm]))
+        emis = (fin.get("emi_check") or {}).get("obligations") or []
+        if emis:
+            S.append(Spacer(1, 4))
+            S.append(grid(["Lender (from statement)", "EMI / month", "Months paid", "Pattern"],
+                          [[e["lender"], _m(e["monthly_amount"]), f"{e['months_paid']} of {e['months_in_statement']}",
+                            "regular" if e["regular"] else ("irregular" if e["running"] else "one-off")
+                            + (f" – missed {', '.join(e['missed_months'])}" if e["missed_months"] else "")] for e in emis],
+                          [56 * mm, 36 * mm, 30 * mm, 46 * mm]))
         for f in fin["findings"]:
             S.append(P(f"[{f['severity'].upper()}] {f['text']}", small))
     else:
@@ -235,8 +251,10 @@ def render_pdf(cam: dict, path: Path) -> Path:
         canv.drawString(18 * mm, 10 * mm, f"{cam['reference']} · AI-assisted draft – final decision by human officer")
         canv.drawRightString(192 * mm, 10 * mm, f"Page {d.page}"); canv.restoreState()
 
-    SimpleDocTemplate(str(path), pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=16 * mm, bottomMargin=16 * mm,
+    buf = io.BytesIO()                       # rendered in memory, written to disk only encrypted
+    SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=16 * mm, bottomMargin=16 * mm,
                       title=f"CAM {cam['reference']}", author="Agentic MSME Underwriting Desk").build(S, onFirstPage=footer, onLaterPages=footer)
+    crypto.write_file(path, buf.getvalue())
     return path
 
 
@@ -259,7 +277,9 @@ def email_bodies(app: dict, cam: dict, url: str) -> tuple[str, str]:
         lines.append(f"Indicative structure : {_m(loan['suggested_amount'])} @ {loan['rate_min']}–{loan['rate_max']}% for {loan['tenure_months']} months")
     for c in rec.get("conditions", []):
         lines.append(f"  - {c}")
-    lines += ["", "The AI agents only recommend and supply evidence. The decision is yours.", f"Open the case: {url}", "The full CAM is attached as PDF."]
+    lines += ["", "The AI agents only recommend and supply evidence. The decision is yours.", f"Open the case: {url}",
+              "The full CAM is attached as PDF." if config.EMAIL_ATTACH_CAM else
+              "For data protection the CAM is not attached – open the case (sign-in required) to read or download it."]
     text = "\n".join(lines)
     html = "<div style='font-family:Arial,sans-serif;font-size:14px;color:#111'>" + "<br>".join(
         l.replace("&", "&amp;").replace("<", "&lt;") for l in lines) + "</div>"

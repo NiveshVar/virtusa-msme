@@ -103,11 +103,41 @@ class LoanStructuringAgent(BaseAgent):
         for inc in comp.get("inconsistencies", []):
             conditions.append(f"Resolve inconsistency: {inc}.")
 
+        # findings that must be cleared before disbursal even when the numbers work
+        fin = ctx.data("financial_analysis") or {}
+        gap = (fin.get("variance") or {}).get("declared_vs_bank")
+        revenue_gap = bool(gap is not None and gap > pol["revenue_variance_flag"])
+        if revenue_gap:
+            conditions.append(f"Declared revenue {inr(fin['declared_monthly'])}/month is {gap:.0%} above the bank-evidenced "
+                              f"{inr(final['verified_revenue_monthly'])}/month: obtain the applicant's explanation. "
+                              f"This assessment already uses the bank-evidenced figure.")
+        ec = fin.get("emi_check") or {}
+        emi_issue = ec.get("status") in ("undeclared", "not_found", "partial")
+        if ec.get("status") == "undeclared":
+            conditions.append(f"Undeclared borrowing: the statement shows EMIs of {inr(ec['detected_monthly'])}/month against "
+                              f"{inr(ec['declared'])} declared. Obtain sanction letters / loan statements for all running loans.")
+        elif ec.get("status") in ("not_found", "partial"):
+            conditions.append(f"Declared EMI {inr(ec['declared'])} is not fully visible in the statement "
+                              f"({inr(ec.get('detected_monthly', 0))}/month seen). Obtain the loan account statement showing these repayments.")
+        irregular = [o for o in ec.get("obligations", []) if o.get("running") and not o.get("regular")]
+        for o in irregular:
+            conditions.append(f"Existing EMI to {o['lender']} is irregular"
+                              + (f" (missed {', '.join(o['missed_months'])})" if o["missed_months"] else "")
+                              + ": obtain the lender's repayment track record.")
+        if ec.get("emi_bounces"):
+            conditions.append(f"{ec['emi_bounces']} EMI debit(s) returned unpaid: obtain the lender's statement and reason.")
+        stressed = final.get("dscr_stressed")
+        thin_margin = stressed is not None and stressed < 1.0
+        if thin_margin:
+            conditions.append(f"Thin margin: if sales fall {pol['stress_revenue_drop']:.0%}, DSCR drops to {stressed:.2f}× "
+                              f"(EMIs not covered). Officer to assess sales stability and consider collateral or a CGTMSE guarantee.")
+
         if comp_status == "NON-COMPLIANT" and (comp.get("missing")):
             rec = "REQUEST_DOCUMENTS"
         elif category == "High" or suggested <= 0 or suggested < 0.5 * requested or high_flags or comp_status == "NON-COMPLIANT":
             rec = "REFER_TO_OFFICER"
-        elif category == "Medium" or suggested < requested or medium_flags or comp_status == "CONDITIONAL":
+        elif (category == "Medium" or suggested < requested or medium_flags or comp_status == "CONDITIONAL"
+              or revenue_gap or emi_issue or irregular or ec.get("emi_bounces")):
             rec = "CONDITIONAL_APPROVE"
         else:
             rec = "APPROVE"

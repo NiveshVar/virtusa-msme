@@ -57,7 +57,13 @@ class RiskAssessmentAgent(BaseAgent):
                      f"pending investigation")
         noi_m = revenue_m - op_out_m
         dscr = safe_div(noi_m, debt_service, 0.0)
-        stressed_noi = revenue_m * (1 - pol["stress_revenue_drop"]) - op_out_m
+        # Stress test: sales fall by the policy %. Purchases (stock / raw material) fall with sales; salaries, rent,
+        # utilities, tax and cash withdrawals are treated as fixed. The variable share comes from the statement itself.
+        exp = fin.get("expenses", {})
+        op_total = sum(v for k, v in exp.items() if k not in ("emi_loan", "owner_drawings")) or 1.0
+        variable_share = min(1.0, exp.get("purchases_operating", 0.0) / op_total)
+        drop = pol["stress_revenue_drop"]
+        stressed_noi = revenue_m * (1 - drop) - op_out_m * (1 - variable_share * drop)
         dscr_stress = safe_div(stressed_noi, debt_service, 0.0)
 
         # ---- scorecard (higher points = higher risk) ----
@@ -99,7 +105,7 @@ class RiskAssessmentAgent(BaseAgent):
         snap = {
             "phase": phase, "verified_revenue_monthly": round(revenue_m, 2), "operating_outflow_monthly": round(op_out_m, 2),
             "noi_monthly": round(noi_m, 2), "existing_emi": round(existing_emi, 2), "proposed_emi": round(proposed_emi, 2),
-            "debt_service_monthly": round(debt_service, 2), "dscr": round(dscr, 3), "dscr_stressed": round(dscr_stress, 3),
+            "debt_service_monthly": round(debt_service, 2), "dscr": round(dscr, 3), "dscr_stressed": round(dscr_stress, 3), "stress_variable_cost_share": round(variable_share, 3),
             "risk_score": score, "risk_category": category, "components": comps, "basis": basis,
             "excluded_credits_total": round(excluded_c, 2), "excluded_debits_total": round(excluded_d, 2),
             "meets_policy_dscr": dscr >= pol["min_dscr"], "indicative_rate": rate, "tenure_months": tenure,

@@ -9,6 +9,7 @@ from email.message import EmailMessage
 from pathlib import Path
 
 import config
+from core import crypto
 
 
 def build_message(to_addr: str, subject: str, text: str, html: str, attachment: Path | None) -> EmailMessage:
@@ -18,14 +19,16 @@ def build_message(to_addr: str, subject: str, text: str, html: str, attachment: 
     msg["Subject"] = subject
     msg.set_content(text)
     msg.add_alternative(html, subtype="html")
-    if attachment and attachment.exists():
-        msg.add_attachment(attachment.read_bytes(), maintype="application", subtype="pdf", filename=attachment.name)
+    # The CAM carries personal data: attached only when UW_EMAIL_ATTACH_CAM=1, otherwise the mail holds just the link
+    if config.EMAIL_ATTACH_CAM and attachment and attachment.exists():
+        name = attachment.name[:-4] if attachment.name.endswith(".enc") else attachment.name
+        msg.add_attachment(crypto.read_file(attachment), maintype="application", subtype="pdf", filename=name)
     return msg
 
 
 def _save_outbox(msg: EmailMessage, ref: str) -> Path:
-    p = config.OUTBOX_DIR / f"{ref}.eml"
-    p.write_bytes(bytes(msg))
+    p = config.OUTBOX_DIR / f"{ref}.eml.enc"            # encrypted at rest; read with tools/decrypt_file.py
+    crypto.write_file(p, bytes(msg))
     return p
 
 

@@ -21,7 +21,7 @@ Login → New application + documents → AI Orchestrator → 6 agents → CAM r
 - **Explainable**: every number in the CAM traces back to a document, a formula or a rule.
 - **Fraud flags, never convicts**: an Isolation Forest plus explainable rules (pass-through, round-tripping, structuring, bounces).
 - **Identity hard stop**: if the documents belong to someone other than the applicant, approval is blocked in the UI, on the server and in the CAM.
-- **Security basics**: login with roles, CSRF protection, account lockout, upload limits, Aadhaar stored masked, a full audit trail.
+- **Bank-grade data protection**: branch-level access control, ClamAV virus scanning, a sandboxed document worker, encryption at rest, two-factor sign-in, a tamper-evident audit log and a retention policy (see [Security](#security)).
 
 ---
 
@@ -165,11 +165,42 @@ See `.env.example` for the full list.
 
 ---
 
+## Security
+
+| Threat | Control | Where |
+|---|---|---|
+| One branch reading another branch's customers | Every user and application has a branch. Lists, case pages, APIs, CAM downloads and the activity log show only the user's own branch; another branch's case answers **404** and is logged as `ACCESS_DENIED` | `web/app.py` `get_app_or_404` |
+| Infected upload | Every file is scanned with **ClamAV** (clamd INSTREAM, or clamscan) *before* it is stored. A hit is blocked, logged as `MALWARE_BLOCKED` and kept encrypted in `data/quarantine/`. `UW_AV_REQUIRED=1` refuses uploads when no scanner is reachable | `core/antivirus.py` |
+| Weaponised document (parser exploit, zip bomb, macro, PDF script) | Before storage, a structural check refuses: content that is not a real document, PDF JavaScript / launch actions / attachments, password-protected files, >150 pages, >80 MP images, zip bombs, macros/ActiveX and RTF objects | `core/extraction.py` `inspect_file` |
+| Parser compromise | All parsing and OCR run in a **separate worker process**: isolated interpreter (`-I`), no secrets in its environment, network calls blocked, temp working folder, hard timeout with process-tree kill, memory/CPU limits on Linux. A file that times out goes to human review | `core/sandbox.py`, `core/sandbox_worker.py` |
+| Stolen disk / backup | Uploads, CAM PDFs, outbox e-mails, quarantine, agent outputs, A2A payloads, traces and authenticator secrets are encrypted with **Fernet (AES-128-CBC + HMAC-SHA256)**; keys rotate via `UW_DATA_KEY=new,old`. SQLite `secure_delete` is on | `core/crypto.py` |
+| Stolen password | Optional or mandatory (`UW_ENFORCE_MFA=1`) **TOTP two-factor sign-in** (RFC 6238, a used code cannot be replayed); lockout after 5 failures that survives restarts | `core/mfa.py`, `/account/security` |
+| Unattended screen / stolen cookie | Signed out after 30 min idle (background polling does not count), 8 h maximum; `HttpOnly`, `SameSite`, `Secure` + HSTS behind HTTPS; strict CSP; pages not cached | `web/app.py` |
+| Altered or deleted audit entries | The activity log is append-only (database triggers) and each entry carries an **HMAC chain** over the previous one; the Activity page and `tools/manage_users.py verify-audit` detect any edit | `core/activity_log.py` |
+| Data kept forever / sent by e-mail | Decided cases older than `UW_RETENTION_DAYS` (365) are erased by `tools/purge_expired.py` (the decision record and audit stay). The CAM e-mail carries a link, not the PDF (`UW_EMAIL_ATTACH_CAM=1` to attach) | `core/retention.py` |
+| CSV formula injection | Exported cells starting with `= + - @` are neutralised | `/activity.csv` |
+
+**Production checklist:**
+- Run ClamAV (`clamd`, `freshclam` for updates) and set `UW_AV_REQUIRED=1`.
+- Set `UW_ENFORCE_MFA=1`, and set `UW_COOKIE_SECURE=1` behind HTTPS.
+- Set a fixed `UW_SECRET_KEY`. Keep `UW_DATA_KEY` and `UW_AUDIT_KEY` in a key vault (or HSM), not on the data disk.
+- Run the app in a container. Give the document worker its own `--network none` container for OS-level isolation.
+- Schedule `python tools/purge_expired.py` daily, and run `pip-audit -r requirements.txt` in CI.
+
+**Admin tools:**
+- `tools/manage_users.py`: add a user with a role and branch, reset a password, move a branch, reset 2FA, verify the audit chain.
+- `tools/decrypt_file.py`: decrypt a stored file for an authorised administrator.
+- `tools/purge_expired.py [--dry-run]`: apply the retention policy.
+- `tools/encrypt_existing.py`: one-time, encrypts data stored before this version. Safe to re-run.
+
+---
+
 ## Tests
 
 ```bash
-python tests/test_system.py       # 17 tests
+python tests/test_system.py       # 19 tests
 python tests/test_ai_fallback.py  # 11 tests
+python tests/test_security.py     # 18 tests
 ```
 
 They cover:
@@ -177,6 +208,15 @@ They cover:
 - SMTP, login, CSRF and lockout, and the full web flow
 - name matching and the identity hard stop, including blocking an officer's approval
 - masking, rejection of hallucinated or broken AI output, and KYC never being sent to an LLM
+- the security controls:
+  - branch isolation
+  - a fake ClamAV blocking and quarantining a file
+  - zip bomb, macro, PDF script, encrypted PDF, pixel-bomb and RTF-object rejection
+  - a sandbox with no network and a timeout
+  - encryption on disk
+  - TOTP against the RFC 6238 test vectors, replay refused
+  - idle timeout and lockout surviving a restart
+  - audit-chain tamper detection and retention
 
 No test calls a real LLM: the provider APIs are mocked.
 `test_every_format_yields_same_transactions` needs LibreOffice installed for the legacy formats.
@@ -187,17 +227,18 @@ No test calls a real LLM: the provider APIs are mocked.
 
 ```
 agents/          six agents + LLM fallback
-core/            orchestrator, DB (SQLite), CAM report, mailer, audit log, privacy, validators
+core/            orchestrator, DB (SQLite), CAM report, mailer, audit log, privacy, validators,
+                 extraction, sandbox worker, antivirus, encryption, 2FA, retention
 web/             Flask app, templates, static JS/CSS
 tests/           system and AI-fallback test suites
-tools/           sample-document generators
+tools/           sample-document generators, user admin, decrypt, retention purge
 test_docs/       ready-to-upload test cases (see test_docs/README.md)
 sample_documents/ generated sample sets
 config.py        credit policy, limits, LLM settings
 run.py           entry point
 ```
 
-Runtime data (the SQLite database, uploads, CAM PDFs and the outbox) is written to `data/`, which is gitignored.
+Runtime data (the SQLite database, encrypted uploads, CAM PDFs and the outbox, and the auto-generated keys `.data_key` / `.audit_key` when no key is set in the environment) is written to `data/`, which is gitignored.
 
 ---
 
@@ -212,5 +253,5 @@ Runtime data (the SQLite database, uploads, CAM PDFs and the outbox) is written 
   - real secrets
   - a production server such as waitress or gunicorn, behind HTTPS
   - PostgreSQL instead of SQLite
-  - encryption at rest
+  - the security production checklist above
   - hosting in India, for RBI data-localisation

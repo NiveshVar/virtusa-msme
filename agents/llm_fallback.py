@@ -283,7 +283,7 @@ def run(text: str, parser_type: str, gap: str, parser_result: dict | None, app: 
         out.meta.update(model=resp["model"], usage=resp["usage"], request_id=resp["request_id"])
         db.execute("INSERT INTO llm_extractions(cache_key,application_id,document_id,provider,model,prompt_version,input_chars,"
                    "masked_summary,status,response_json,usage_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (*audit[:4], resp["model"], *audit[5:], "ok", db.dumps(data), db.dumps(resp["usage"]), db.now()))
+                   (*audit[:4], resp["model"], *audit[5:], "ok", db.seal(data), db.dumps(resp["usage"]), db.now()))
 
     data = masked.unmask(data)                       # pseudonyms restored locally; the LLM never saw them
     ai_type = str(data.get("doc_type") or "").lower()

@@ -107,7 +107,9 @@ def test_mismatch_scenario_full_a2a_flow():
     from core import db
     assert db.one("SELECT 1 FROM activity_log WHERE action='CAM_GENERATED'")
     assert db.one("SELECT 1 FROM activity_log WHERE action IN ('EMAIL_QUEUED_OUTBOX','EMAIL_SENT')")
-    pdf = Path(a["report_path"]).read_bytes()
+    from core import crypto
+    assert crypto.is_encrypted_file(Path(a["report_path"]))                               # encrypted at rest
+    pdf = crypto.read_file(Path(a["report_path"]))
     assert pdf.startswith(b"%PDF") and len(pdf) > 8000
 
 
@@ -120,6 +122,36 @@ def test_clean_scenario_no_false_alarm():
     assert out["fraud_detection"]["mode"] == "routine_screening" and out["fraud_detection"]["counts"]["high"] == 0
     assert not any(m["sender"] == "financial_analysis" and m["channel"] == "task_request" for m in r["a2a"])
     assert r["out"]["loan_structuring"]["recommendation"] in ("APPROVE", "CONDITIONAL_APPROVE")
+
+
+def test_existing_emi_is_cross_checked_against_the_statement():
+    """The clean statement repays HDFC ₹15,000 on the 15th of every month."""
+    _ensure_samples()
+    fresh_env()
+    ok = run_pipeline(make_app(core_docs("clean"), declared_monthly_revenue=300_000, existing_emi=15_000))["out"]
+    ec = ok["financial_analysis"]["emi_check"]
+    assert ec["status"] == "match" and ec["detected_monthly"] == 15_000
+    assert ec["obligations"][0]["regular"] and ec["obligations"][0]["months_paid"] == ec["obligations"][0]["months_in_statement"]
+    assert not any(w in c for c in ok["loan_structuring"]["conditions"] for w in ("Undeclared", "not fully visible", "irregular"))
+
+    hidden = run_pipeline(make_app(core_docs("clean"), declared_monthly_revenue=300_000, existing_emi=0))["out"]
+    assert hidden["financial_analysis"]["emi_check"]["status"] == "undeclared"
+    assert hidden["risk_assessment"]["current"]["existing_emi"] == 15_000            # the higher, real figure drives DSCR
+    assert hidden["loan_structuring"]["recommendation"] != "APPROVE"
+    assert any("Undeclared borrowing" in c for c in hidden["loan_structuring"]["conditions"])
+
+    over = run_pipeline(make_app(core_docs("clean"), declared_monthly_revenue=300_000, existing_emi=30_000))["out"]
+    assert over["financial_analysis"]["emi_check"]["status"] == "partial"
+    assert over["risk_assessment"]["current"]["existing_emi"] == 30_000
+    assert any("not fully visible" in c for c in over["loan_structuring"]["conditions"])
+
+
+def test_overstated_revenue_always_carries_a_condition():
+    _ensure_samples()
+    fresh_env()
+    loan = run_pipeline(make_app(core_docs("clean"), declared_monthly_revenue=500_000))["out"]["loan_structuring"]
+    assert loan["recommendation"] != "APPROVE"
+    assert any("above the bank-evidenced" in c for c in loan["conditions"])
 
 
 def test_missing_documents_and_unreadable_input_degrade_gracefully():
@@ -226,7 +258,8 @@ def test_officer_cannot_approve_an_identity_mismatch():
     r = c.post(f"/applications/{app_id}/decision", data={"csrf_token": t, "decision": "reject",
                                                        "remarks": "KYC, ITR, GST and bank belong to another person"}, follow_redirects=True)
     assert db.one("SELECT status FROM applications WHERE id=?", (app_id,))["status"] == "REJECTED"
-    pdf = Path(db.one("SELECT report_path FROM applications WHERE id=?", (app_id,))["report_path"]).read_bytes()
+    from core import crypto
+    pdf = crypto.read_file(Path(db.one("SELECT report_path FROM applications WHERE id=?", (app_id,))["report_path"]))
     assert pdf.startswith(b"%PDF")
 
 
@@ -260,12 +293,13 @@ def test_email_really_sent_via_smtp():
     _ensure_samples()
     import os
     port = 2525 + (int(time.time()) % 300)
-    os.environ.update(SMTP_HOST="127.0.0.1", SMTP_PORT=str(port), SMTP_SECURITY="none", SMTP_FROM="desk@bank.test")
+    os.environ.update(SMTP_HOST="127.0.0.1", SMTP_PORT=str(port), SMTP_SECURITY="none", SMTP_FROM="desk@bank.test",
+                      UW_EMAIL_ATTACH_CAM="1")
     box: list[str] = []
     _fake_smtp(port, box)
     fresh_env()
     r = run_pipeline(make_app(core_docs("mismatch")))
-    for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_FROM"): os.environ.pop(k, None)
+    for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_FROM", "UW_EMAIL_ATTACH_CAM"): os.environ.pop(k, None)
     assert r["app"]["email_status"] == "sent", r["app"]["email_detail"]
     time.sleep(0.3)
     assert box and "officer@example.com" in box[0] and "CAM" in box[0] and "application/pdf" in box[0]

@@ -25,7 +25,7 @@ from agents.financial_analysis_agent import FinancialAnalysisAgent
 from agents.fraud_detection_agent import FraudDetectionAgent
 from agents.loan_structuring_agent import LABELS, LoanStructuringAgent
 from agents.risk_assessment_agent import RiskAssessmentAgent
-from core import activity_log, cam_report, db, mailer
+from core import activity_log, cam_report, crypto, db, mailer
 from core.utils import inr
 
 AGENTS = {a.key: a() for a in (DocumentIntelligenceAgent, FinancialAnalysisAgent, FraudDetectionAgent,
@@ -54,14 +54,14 @@ class Run:
     # ---- persistence helpers ----
     def trace(self, agent_key: str, message: str) -> None:
         db.execute("INSERT INTO agent_trace(application_id,run_no,agent_key,ts,message) VALUES(?,?,?,?,?)",
-                   (self.app_id, self.run_no, agent_key, db.now(), message[:600]))
+                   (self.app_id, self.run_no, agent_key, db.now(), crypto.seal_text(message[:600])))
 
     def a2a(self, sender: str, receiver: str, channel: str, subject: str, payload: dict | None = None) -> None:
         with self.lock:
             self.seq += 1
             seq = self.seq
         db.execute("INSERT INTO a2a_messages(application_id,run_no,seq,ts,sender,receiver,channel,subject,payload_json) VALUES(?,?,?,?,?,?,?,?,?)",
-                   (self.app_id, self.run_no, seq, db.now(), sender, receiver, channel, subject, db.dumps(payload or {})))
+                   (self.app_id, self.run_no, seq, db.now(), sender, receiver, channel, subject, db.seal(payload or {})))
         activity_log.log("A2A_MESSAGE", self.user, self.app_id, f"{sender} → {receiver} [{channel}] {subject}")
 
     def set_status(self, key: str, status: str, phase: str | None = None, summary: str | None = None,
@@ -74,7 +74,7 @@ class Run:
         sets, params = ["status=?"], [status]
         if phase is not None: sets.append("phase=?"); params.append(phase)
         if summary is not None: sets.append("summary=?"); params.append(summary)
-        if output is not None: sets.append("output_json=?"); params.append(db.dumps(output))
+        if output is not None: sets.append("output_json=?"); params.append(db.seal(output))
         if error is not None: sets.append("error=?"); params.append(error)
         if started: sets.append("started_at=?"); params.append(db.now())
         if finished: sets.append("finished_at=?"); params.append(db.now())
@@ -226,13 +226,13 @@ def _pipeline(run: Run) -> None:
         officer = db.one("SELECT * FROM users WHERE id=?", (app["officer_id"],))
         docs = db.query("SELECT * FROM documents WHERE application_id=?", (app_id,))
         cam = cam_report.build_cam(app, run.results, officer, docs, run.evidence)
-        pdf_path = config.REPORT_DIR / f"{app['ref']}_run{run.run_no}_CAM.pdf"
+        pdf_path = config.REPORT_DIR / f"{app['ref']}_run{run.run_no}_CAM.pdf.enc"     # encrypted at rest
         cam_report.render_pdf(cam, pdf_path)
         rec = (run.results.get("loan_structuring") or {}).get("recommendation")
         db.execute("UPDATE applications SET report_path=?, ai_recommendation=?, status='AWAITING_DECISION', updated_at=? WHERE id=?",
                    (str(pdf_path), rec, db.now(), app_id))
         db.execute("INSERT INTO agent_runs(application_id,run_no,agent_key,phase,status,finished_at,summary,output_json) VALUES(?,?,?,?,?,?,?,?)",
-                   (app_id, run.run_no, "cam_report", "CAM", "done", db.now(), f"CAM generated: {pdf_path.name}", db.dumps(cam)))
+                   (app_id, run.run_no, "cam_report", "CAM", "done", db.now(), f"CAM generated: {pdf_path.name}", db.seal(cam)))
         activity_log.log("CAM_GENERATED", run.user, app_id, f"{pdf_path.name}; AI recommendation: {LABELS.get(rec, rec)}")
         run.a2a("orchestrator", "officer", "evidence", "CAM report and supporting evidence delivered for human decision", {"report": pdf_path.name})
 
