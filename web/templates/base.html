@@ -12,16 +12,16 @@
   <div class="frame">
     {% block nav %}
     <header class="nav">
-      <a class="brand" href="{{ url_for('workspace') }}">Underwriting Desk</a>
+      <a class="brand" href="{{ url_for('desk_home' if HOME_VIEW == 'desk' else 'workspace') }}">Underwriting Desk</a>
       <nav class="nav-links">
+        <a href="{{ url_for('desk_home') }}" class="{{ 'active' if request.endpoint in ('desk_home','desk_case','desk_new') }}">Desk</a>
         <a href="{{ url_for('workspace') }}" class="{{ 'active' if request.endpoint in ('workspace','view_application') }}">Workspace</a>
         <a href="{{ url_for('new_application') }}" class="{{ 'active' if request.endpoint=='new_application' }}">New application</a>
         <a href="{{ url_for('activity') }}" class="{{ 'active' if request.endpoint=='activity' }}">Activity log</a>
-        <a href="{{ url_for('account_security') }}" class="{{ 'active' if request.endpoint=='account_security' }}">Security</a>
       </nav>
       <div class="nav-right">
         {% if user %}
-        <div class="who"><b>{{ user.full_name }}</b>{{ user.role|capitalize }} · {{ user.branch }}</div>
+        <div class="who"><b>{{ user.full_name }}</b>{{ user.role|capitalize }} · {{ user.branch }} · <a href="{{ url_for('account_security') }}" class="{{ 'active' if request.endpoint=='account_security' }}">Security</a></div>
         <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-outline btn-sm">Sign out</button></form>
         {% endif %}
       </div>

@@ -25,7 +25,7 @@ from agents.financial_analysis_agent import FinancialAnalysisAgent
 from agents.fraud_detection_agent import FraudDetectionAgent
 from agents.loan_structuring_agent import LABELS, LoanStructuringAgent
 from agents.risk_assessment_agent import RiskAssessmentAgent
-from core import activity_log, cam_report, crypto, db, mailer
+from core import activity_log, cam_report, crypto, db, mailer, summary
 from core.utils import inr
 
 AGENTS = {a.key: a() for a in (DocumentIntelligenceAgent, FinancialAnalysisAgent, FraudDetectionAgent,
@@ -226,6 +226,14 @@ def _pipeline(run: Run) -> None:
         officer = db.one("SELECT * FROM users WHERE id=?", (app["officer_id"],))
         docs = db.query("SELECT * FROM documents WHERE application_id=?", (app_id,))
         cam = cam_report.build_cam(app, run.results, officer, docs, run.evidence)
+        run.set_status("orchestrator", "running", phase="Writing the plain-English summary")
+        cam["summary"] = summary.build(app, run.results)
+        s = cam["summary"]
+        run.trace("orchestrator", "Plain-English summary: " + (f"worded by AI ({s['model']}), every number and finding verified"
+                                                             if s["source"] == "ai" else (s.get("note") or "generated from the agents' findings")))
+        activity_log.log("SUMMARY_GENERATED", run.user, app_id,
+                         f"{'AI-worded, verified' if s['source'] == 'ai' else 'template'}; {len(s['points'])} point(s)"
+                         + (f"; {s['note']}" if s.get("note") and s["source"] != "ai" and "off" not in s["note"] else ""))
         pdf_path = config.REPORT_DIR / f"{app['ref']}_run{run.run_no}_CAM.pdf.enc"     # encrypted at rest
         cam_report.render_pdf(cam, pdf_path)
         rec = (run.results.get("loan_structuring") or {}).get("recommendation")

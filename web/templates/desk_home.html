@@ -1,0 +1,43 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import ico %}
+{% block title %}Desk{% endblock %}
+{% macro verdict_chip(code) -%}
+  {%- if code -%}
+  <span class="chip {{ 'ok' if code=='APPROVE' else 'bad' if code=='IDENTITY_MISMATCH' else 'warn' }}">{{
+    {'APPROVE':'Checks passed','CONDITIONAL_APPROVE':'Passed, with conditions','REFER_TO_OFFICER':'Needs review',
+     'REQUEST_DOCUMENTS':'Documents needed','IDENTITY_MISMATCH':'Identity mismatch'}.get(code, code) }}</span>
+  {%- else -%}<span class="muted small">—</span>{%- endif -%}
+{%- endmacro %}
+{% macro case_rows(rows) %}
+  <div class="desk-list">
+  {% for a in rows %}
+    <a class="desk-item glass" href="{{ url_for('desk_case', app_id=a.id) }}">
+      <div class="desk-item-main">
+        <b>{{ a.business_name }}</b>
+        <span class="muted small">{{ a.applicant_name }} · {{ a.ref }}</span>
+      </div>
+      <div class="desk-item-amt">{{ a.loan_amount|inr }}</div>
+      <div class="desk-item-tags">{{ verdict_chip(a.ai_recommendation) }}
+        <span class="chip {{ 'info' if a.status=='PROCESSING' else 'ok' if a.status=='APPROVED' else 'bad' if a.status in ('REJECTED','ERROR') else '' }}">{{ STATUS_LABELS[a.status] }}</span></div>
+      <div class="muted small desk-item-when">{{ a.updated_at|dt }}</div>
+    </a>
+  {% endfor %}
+  </div>
+{% endmacro %}
+{% block content %}
+<div class="page">
+  <div class="page-head">
+    <div><div class="eyebrow">Desk · branch {{ user.branch }}</div>
+      <h1 class="display" style="font-size:clamp(36px,4.6vw,54px);margin-bottom:0">Hello, {{ user.full_name.split(' ')[0] }}</h1>
+      <div class="muted" style="margin-top:8px">{{ 'Cases assigned to you for a decision, and everything in your branch.' if user.role == 'officer'
+                                                    else 'Upload an applicant\'s documents and get a plain-English result in about a minute.' }}</div></div>
+    <a class="btn btn-light" href="{{ url_for('desk_new') }}">{{ ico('upload',16) }} Upload &amp; analyse</a>
+  </div>
+
+  <h2 class="desk-h2">{{ mine_title }} <span class="muted">({{ mine|length }})</span></h2>
+  {% if mine %}{{ case_rows(mine) }}{% else %}<div class="glass desk-empty muted">Nothing waiting for you right now.</div>{% endif %}
+
+  <h2 class="desk-h2">All cases in your branch</h2>
+  {% if others %}{{ case_rows(others) }}{% else %}<div class="glass desk-empty muted">No other cases yet.</div>{% endif %}
+</div>
+{% endblock %}

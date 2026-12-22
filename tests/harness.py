@@ -18,6 +18,7 @@ def fresh_env(llm_provider: str = "none"):
     os.environ["UW_DATA_DIR"] = d
     os.environ["UW_STEP_DELAY"] = "0"
     os.environ["LLM_PROVIDER"] = llm_provider      # tests never reach a real LLM unless they say so
+    os.environ.setdefault("UW_AI_SUMMARY", "0")     # the summary tests switch the AI rewording on themselves
     os.environ.setdefault("UW_AV_MODE", "off")       # the security tests switch ClamAV on against a fake daemon
     for m in [m for m in sys.modules if m == "config" or m.startswith(("core", "agents", "web"))]:
         del sys.modules[m]

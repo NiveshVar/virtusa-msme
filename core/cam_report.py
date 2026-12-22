@@ -126,6 +126,17 @@ def render_pdf(cam: dict, path: Path) -> Path:
         stop.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#b42318")),
                                   ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
         S += [Spacer(1, 4), stop]
+    sm = cam.get("summary")
+    if sm:
+        S.append(Paragraph("Summary in plain English", h2))
+        rows = [("In short", sm["overview"])]
+        rows += [(p["agent_name"], {"serious": "Serious: ", "concern": "To check: ", "good": "OK: "}[p["severity"]] + p["text"])
+                 for p in sm["points"]]
+        if sm["next_steps"]:
+            rows.append(("Next steps", "\n".join(f"• {x}" for x in sm["next_steps"])))
+        S.append(kv(rows))
+        S.append(P("Worded by AI from the agents' findings; every number and finding was checked by the system." if sm["source"] == "ai"
+                   else "Generated from the agents' findings.", small))
     S.append(Paragraph("1. AI recommendation", h2))
     S.append(kv([("Recommendation", rec.get("label") or "—")] +
                 [("Rationale", " ".join(rec.get("rationale", [])) or "—")] +
@@ -277,6 +288,10 @@ def email_bodies(app: dict, cam: dict, url: str) -> tuple[str, str]:
         lines.append(f"Indicative structure : {_m(loan['suggested_amount'])} @ {loan['rate_min']}–{loan['rate_max']}% for {loan['tenure_months']} months")
     for c in rec.get("conditions", []):
         lines.append(f"  - {c}")
+    sm = cam.get("summary")
+    if sm:
+        lines += ["", "In plain English:", sm["overview"]]
+        lines += [f"  [{p['agent_name']}] {p['text']}" for p in sm["points"]]
     lines += ["", "The AI agents only recommend and supply evidence. The decision is yours.", f"Open the case: {url}",
               "The full CAM is attached as PDF." if config.EMAIL_ATTACH_CAM else
               "For data protection the CAM is not attached – open the case (sign-in required) to read or download it."]

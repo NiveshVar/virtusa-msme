@@ -91,6 +91,8 @@ SECURITY = {
 # Documents, CAMs, e-mails and extracted data of DECIDED applications are erased after this many days
 # (python tools/purge_expired.py, run daily). The decision record and the audit log are kept. 0 = never.
 RETENTION_DAYS = int(os.getenv("UW_RETENTION_DAYS", "365"))
+# page shown after sign-in: "workbench" (full agent view, for demos and auditors) or "desk" (plain view for daily users)
+HOME_VIEW = "desk" if os.getenv("UW_HOME", "workbench").strip().lower() == "desk" else "workbench"
 # The CAM holds personal data: by default the e-mail carries only a link to the desk (login required).
 EMAIL_ATTACH_CAM = _flag("UW_EMAIL_ATTACH_CAM", "0")
 
@@ -146,6 +148,8 @@ LLM = {
     "timeout": float(os.getenv("LLM_TIMEOUT", "300")),
     "max_output_tokens": int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "64000")),
     "max_input_chars": int(os.getenv("LLM_MAX_INPUT_CHARS", "150000")),  # larger documents are never truncated: they go to a human
+    # plain-English case summary: the LLM only rewords the agents' findings, and Python verifies every answer
+    "summary": _flag("UW_AI_SUMMARY", "1"),
 }
 
 # ---- mail -----------------------------------------------------------------

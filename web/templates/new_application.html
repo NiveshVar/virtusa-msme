@@ -3,9 +3,10 @@
 {% block title %}New application{% endblock %}
 {% block content %}
 <div class="page">
-  <div class="page-head"><div><div class="eyebrow">Applicant &amp; document input</div><h1 class="display" style="font-size:clamp(38px,5vw,60px);margin-bottom:0">New MSME application</h1></div></div>
-  <form method="post" enctype="multipart/form-data" class="form-grid" id="newform">
+  <div class="page-head"><div><div class="eyebrow">{{ 'Desk · new case' if desk else 'Applicant &amp; document input'|safe }}</div><h1 class="display" style="font-size:clamp(38px,5vw,60px);margin-bottom:0">{{ 'Upload &amp; analyse'|safe if desk else 'New MSME application' }}</h1></div></div>
+  <form method="post" action="{{ url_for('new_application') }}" enctype="multipart/form-data" class="form-grid" id="newform">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% if desk %}<input type="hidden" name="view" value="desk">{% endif %}
     <div class="glass" style="padding:28px">
       <div class="h3">Loan application form</div><div class="muted small">What the applicant declares. The agents check it against the documents.</div>
       <div class="two"><div><label class="f">Applicant (owner) name *</label><input class="in" name="applicant_name" value="{{ form.get('applicant_name','') }}" required></div>
@@ -30,8 +31,8 @@
         <input type="file" name="documents" id="files" multiple accept=".pdf,.doc,.docx,.rtf,.odt,.txt,.csv,.xls,.xlsx,.ods,.png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp,.gif">
       </label>
       <ul class="filelist" id="filelist"></ul>
-      <button class="btn btn-dark" style="width:100%;justify-content:center;margin-top:20px">Create application {{ ico('arrow',16) }}</button>
-      <p class="muted small" style="margin:12px 0 0">You will start the AI underwriting from the next screen.</p>
+      <button class="btn btn-dark" style="width:100%;justify-content:center;margin-top:20px">{{ 'Upload and analyse' if desk else 'Create application' }} {{ ico('arrow',16) }}</button>
+      <p class="muted small" style="margin:12px 0 0">{{ 'The analysis starts as soon as the files are uploaded – it takes about a minute.' if desk else 'You will start the AI underwriting from the next screen.' }}</p>
     </div>
   </form>
 </div>

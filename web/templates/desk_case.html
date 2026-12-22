@@ -1,0 +1,144 @@
+{% extends 'base.html' %}
+{% from '_icons.html' import ico %}
+{% block title %}{{ a.ref }}{% endblock %}
+{% block content %}
+<div class="page desk" id="deskPage" data-state-url="{{ url_for('state', app_id=a.id) }}" data-running="{{ '1' if running else '0' }}">
+  <div class="page-head">
+    <div>
+      <div class="eyebrow">{{ a.ref }} · {{ STATUS_LABELS[a.status] }}</div>
+      <h1 class="display" style="font-size:clamp(32px,4.2vw,50px);margin:14px 0 0">{{ a.business_name }}</h1>
+      <div class="muted">{{ a.applicant_name }} · asks for {{ a.loan_amount|inr }} over {{ a.tenure_months }} months{% if a.purpose %} · {{ a.purpose }}{% endif %}</div>
+    </div>
+    <div class="row" style="gap:10px">
+      <a class="btn btn-outline btn-sm" href="{{ url_for('desk_home') }}">← Desk</a>
+      <a class="btn btn-outline btn-sm" href="{{ url_for('view_application', app_id=a.id) }}" title="Every agent's work and the full evidence">Technical view</a>
+    </div>
+  </div>
+
+  {# ------------------------------------------------------------ in progress #}
+  {% if running %}
+  <div class="paper desk-card" id="progress">
+    <div class="h3">Analysing the documents…</div>
+    <div class="muted small">This usually takes under a minute. The page updates by itself.</div>
+    <ol class="desk-steps">
+      {% for label, keys in steps %}<li data-keys="{{ keys|join(',') }}"><span class="dot"></span>{{ label }}</li>{% endfor %}
+    </ol>
+  </div>
+  {% endif %}
+
+  {% if a.status == 'ERROR' and not running %}
+  <div class="flash error">The analysis stopped because of an error. Check the documents and press <b>Start analysis</b> again, or open the technical view for details.</div>
+  {% endif %}
+  {% if a.status == 'DOCS_REQUESTED' %}
+  <div class="flash warn">{{ a.decision_by }} asked for more documents{% if a.decision_remarks %}: “{{ a.decision_remarks }}”{% endif %}. Add them below and start the analysis again.</div>
+  {% endif %}
+
+  {# ------------------------------------------------------------ upload / start #}
+  {% if editable %}
+  <div class="paper desk-card">
+    <div class="h3">Documents</div>
+    <div class="muted small">Bank statement, GST return, ITR and KYC – PDF, Word, photo or spreadsheet.</div>
+    <div style="margin-top:10px">
+      {% for d in docs %}<div class="doc-row"><span>{{ d.original_name }} <span class="fmt">{{ (d.detected_format or '')|upper }}</span>
+        {% if d.av_status == 'clean' %}<span class="chip ok">virus-scanned</span>{% elif d.av_status %}<span class="chip warn">not virus-scanned</span>{% endif %}</span>
+        <form method="post" action="{{ url_for('delete_document', app_id=a.id, doc_id=d.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="view" value="desk">
+          <button class="btn btn-sm btn-outline" style="color:#333;border-color:#ccc">Remove</button></form></div>
+      {% else %}<div class="muted small" style="padding:8px 0">No documents yet.</div>{% endfor %}
+    </div>
+    <form method="post" enctype="multipart/form-data" action="{{ url_for('add_documents', app_id=a.id) }}" style="margin-top:14px">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="view" value="desk">
+      <label class="drop" id="drop" style="display:block;padding:18px">{{ ico('upload',24) }}<div style="font-weight:500;margin-top:6px">Drop files here or click to browse</div>
+        <input type="file" name="documents" id="files" multiple accept=".pdf,.doc,.docx,.rtf,.odt,.txt,.csv,.xls,.xlsx,.ods,.png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp,.gif"></label>
+      <ul class="filelist" id="filelist"></ul>
+      <button class="btn btn-outline btn-sm" style="margin-top:10px;color:#333;border-color:#ccc">Upload selected</button>
+    </form>
+    <form method="post" action="{{ url_for('start_run', app_id=a.id) }}" style="margin-top:16px">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="view" value="desk">
+      <button class="btn btn-dark" {{ 'disabled' if not docs }}>{{ 'Analyse again' if a.run_count else 'Start analysis' }} {{ ico('arrow',16) }}</button>
+    </form>
+  </div>
+  {% endif %}
+
+  {# ------------------------------------------------------------ result #}
+  {% if summary and not running %}
+  {% set v = summary.verdict %}
+  <div class="desk-verdict {{ v.tone }}">
+    <div class="tiny" style="letter-spacing:.12em;text-transform:uppercase;opacity:.8">AI recommendation · the final decision is the officer's</div>
+    <div class="desk-verdict-label">{{ v.label }}</div>
+    <div>{{ v.headline }}</div>
+  </div>
+
+  <div class="desk-grid">
+    <div class="paper desk-card">
+      <div class="h3">In short</div>
+      <p style="margin:8px 0 4px;font-size:15.5px;line-height:1.6">{{ summary.overview }}</p>
+      <div class="muted tiny">{% if summary.source == 'ai' %}Worded by AI from the agents' findings; every number and finding was checked by the system before it was shown.{% else %}Written from the agents' findings.{% endif %}</div>
+
+      <div class="h3" style="margin-top:22px">What the checks found</div>
+      <ul class="desk-points">
+        {% for p in summary.points %}
+        <li class="{{ p.severity }}"><span class="sev">{{ {'serious':'Serious','concern':'To check','good':'OK'}[p.severity] }}</span>
+          <div><span class="agent-tag">{{ p.agent_name }}</span> {{ p.text }}</div></li>
+        {% endfor %}
+      </ul>
+
+      {% if summary.next_steps %}
+      <div class="h3" style="margin-top:22px">{{ 'Before you decide' if user.role == 'officer' else 'What happens next' }}</div>
+      <ol class="desk-next">{% for s in summary.next_steps %}<li>{{ s }}</li>{% endfor %}</ol>
+      {% endif %}
+    </div>
+
+    <div>
+      <div class="glass desk-card">
+        <div class="h3">Key numbers</div>
+        <dl class="desk-nums">{% for k, val in summary.numbers %}<dt>{{ k }}</dt><dd>{{ val }}</dd>{% endfor %}</dl>
+        <div class="row" style="gap:8px;margin-top:14px">
+          <a class="btn btn-outline btn-sm" target="_blank" href="{{ url_for('report', app_id=a.id) }}">{{ ico('doc',16) }} Full report (PDF)</a>
+          <a class="btn btn-outline btn-sm" href="{{ url_for('report', app_id=a.id, dl=1) }}">Download</a>
+        </div>
+      </div>
+      {% if cam and cam.documents %}
+      <div class="glass desk-card">
+        <div class="h3">Documents read</div>
+        <ul class="desk-docs">{% for d in cam.documents %}
+          <li><span>{{ d.name }}<span class="muted small"> · {{ d.type }}</span></span>
+            {% if d.review %}<span class="chip warn" title="{{ d.reasons|join('; ') }}">needs a check</span>{% else %}<span class="chip ok">read</span>{% endif %}</li>
+        {% endfor %}</ul>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+
+  {# ------------------------------------------------------------ decision #}
+  {% if a.status == 'AWAITING_DECISION' %}
+    {% if can_decide %}
+    <form class="glass desk-card" method="post" action="{{ url_for('decide', app_id=a.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="view" value="desk">
+      <div class="h3">Your decision</div>
+      <label class="f" for="remarks">Remarks <span class="muted">(required to reject or ask for documents)</span></label>
+      <textarea class="in" id="remarks" name="remarks" rows="3" placeholder="Why you decided this"></textarea>
+      <div class="dbtns">
+        {% if a.ai_recommendation == 'IDENTITY_MISMATCH' %}
+        <button class="btn btn-ok" disabled title="The documents do not match the applicant">Approve</button>
+        {% else %}<button class="btn btn-ok" name="decision" value="approve">Approve</button>{% endif %}
+        <button class="btn btn-danger" name="decision" value="reject">Reject</button>
+        <button class="btn btn-outline" name="decision" value="request_documents">Ask for documents</button>
+      </div>
+      {% if a.ai_recommendation == 'IDENTITY_MISMATCH' %}<div class="muted small" style="margin-top:8px">Approval is blocked: the documents do not belong to the applicant.</div>{% endif %}
+    </form>
+    {% else %}
+    <div class="glass desk-card muted">The report has been sent to <b style="color:var(--ink)">{{ a.officer_name }}</b>, who will make the decision.</div>
+    {% endif %}
+  {% elif a.status in ('APPROVED', 'REJECTED') %}
+  <div class="desk-verdict {{ 'ok' if a.status == 'APPROVED' else 'bad' }}">
+    <div class="desk-verdict-label">{{ a.decision }} by {{ a.decision_by }}</div>
+    <div>{{ a.decision_at|dt }}{% if a.decision_remarks %} · “{{ a.decision_remarks }}”{% endif %}</div>
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
+{% endblock %}
+{% block after %}
+<script src="{{ url_for('static', filename='js/common.js') }}"></script>
+<script src="{{ url_for('static', filename='js/desk.js') }}"></script>
+{% endblock %}

@@ -21,6 +21,8 @@ Login → New application + documents → AI Orchestrator → 6 agents → CAM r
 - **Explainable**: every number in the CAM traces back to a document, a formula or a rule.
 - **Fraud flags, never convicts**: an Isolation Forest plus explainable rules (pass-through, round-tripping, structuring, bounces).
 - **Identity hard stop**: if the documents belong to someone other than the applicant, approval is blocked in the UI, on the server and in the CAM.
+- **Desk view for daily users**: upload and see. A plain-English result names the agent behind each finding, with the decision buttons for the officer. The full agent workbench stays available for demos and audits.
+- **Hybrid plain-English summary**: the agents supply the facts and the LLM (Groq, Grok or Claude) only rewords them. Python refuses any answer that invents a number, uses a decision word, drops a finding or changes the next steps, and then uses a built-in template instead.
 - **Bank-grade data protection**: branch-level access control, ClamAV virus scanning, a sandboxed document worker, encryption at rest, two-factor sign-in, a tamper-evident audit log and a retention policy (see [Security](#security)).
 
 ---
@@ -165,6 +167,36 @@ See `.env.example` for the full list.
 
 ---
 
+## Desk view and plain-English summary
+
+There are two views of the same case:
+
+| | Desk (`/desk`) | Workbench (`/`, the case page) |
+|---|---|---|
+| For | analysts and officers in daily work | demos, the jury, auditors, IT |
+| Shows | the recommendation, a short summary, findings tagged by agent, next steps, key numbers, the decision | agents, the A2A flow, traces and every output |
+
+- **Analyst**: *Upload & analyse* starts the analysis as soon as the files are accepted. A progress bar shows the steps, then the result appears. The analyst never sees decision buttons.
+- **Officer**: *Waiting for your decision* lists the cases assigned to them. Approval stays blocked on an identity mismatch.
+- `UW_HOME=desk` makes the desk the page you land on after sign-in.
+
+**How the summary is made** (`core/summary.py`):
+1. **Facts.** The agents' findings become a list of facts. Each fact is tagged with its agent and a severity (serious / to check / OK). Identity failures are described without the names.
+2. **Template.** A deterministic summary is always built from those facts.
+3. **AI wording.** The masked facts go to the configured LLM, which is asked only to reword them.
+4. **Verification.** The AI answer is shown only if it passes every check:
+   - every number in it appears in the facts
+   - it uses no decision words (the recommendation is always the agents', shown separately)
+   - every serious and to-check finding is kept, and only real fact IDs are cited
+   - the next steps stay one-for-one
+   - no identifier slipped through
+
+   Otherwise the template is shown, and the reason is recorded in the trace and in `llm_extractions`.
+
+The summary appears in the desk view, at the top of the CAM PDF and in the officer's e-mail. `UW_AI_SUMMARY=0` keeps it template-only. Cases analysed before this feature get a template summary rebuilt from their saved findings.
+
+---
+
 ## Security
 
 | Threat | Control | Where |
@@ -201,6 +233,7 @@ See `.env.example` for the full list.
 python tests/test_system.py       # 19 tests
 python tests/test_ai_fallback.py  # 11 tests
 python tests/test_security.py     # 18 tests
+python tests/test_desk.py         # 12 tests
 ```
 
 They cover:
@@ -217,6 +250,7 @@ They cover:
   - TOTP against the RFC 6238 test vectors, replay refused
   - idle timeout and lockout surviving a restart
   - audit-chain tamper detection and retention
+- the desk view flow and the summary checks: invented numbers, decision words, dropped findings, unknown facts, an AI outage, and no names sent
 
 No test calls a real LLM: the provider APIs are mocked.
 `test_every_format_yields_same_transactions` needs LibreOffice installed for the legacy formats.

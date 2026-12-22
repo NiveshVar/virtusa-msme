@@ -18,7 +18,7 @@ from werkzeug.security import check_password_hash
 
 import config
 from agents.document_intelligence_agent import DOC_LABELS
-from core import activity_log, antivirus, crypto, db, mfa, orchestrator, sandbox
+from core import activity_log, antivirus, crypto, db, mfa, orchestrator, sandbox, summary
 from core.orchestrator import AGENTS, AGENT_ORDER
 from core.utils import inr
 
@@ -30,6 +30,13 @@ STATUS_LABELS = {
 DECISIONS = {"approve": ("APPROVED", "Approved"), "reject": ("REJECTED", "Rejected"),
              "request_documents": ("DOCS_REQUESTED", "Documents requested")}
 EDITABLE = {"DRAFT", "DOCS_REQUESTED", "ERROR"}
+# the desk view's progress bar: plain-English steps, each done when all its agents are done
+DESK_STEPS = [("Reading the documents", ["document_intelligence"]),
+              ("Checking income and expenses", ["financial_analysis"]),
+              ("Checking identity and compliance", ["compliance"]),
+              ("Screening for unusual transactions", ["fraud_detection"]),
+              ("Working out repayment capacity and loan terms", ["risk_assessment", "loan_structuring"]),
+              ("Writing the report", ["cam_report"])]
 SEC = config.SECURITY
 # pages a signed-in user may open before finishing a mandatory authenticator set-up
 MFA_EXEMPT = {"account_security", "logout", "static"}
@@ -56,7 +63,7 @@ def create_app() -> Flask:
 
     @app.context_processor
     def _ctx():
-        return {"user": g.get("user"), "csrf_token": session.get("csrf", ""), "STATUS_LABELS": STATUS_LABELS,
+        return {"user": g.get("user"), "csrf_token": session.get("csrf", ""), "STATUS_LABELS": STATUS_LABELS, "HOME_VIEW": config.HOME_VIEW,
                 "AGENT_CARDS": [AGENTS[k].card() for k in AGENT_ORDER]}
 
     @app.before_request
@@ -147,9 +154,16 @@ def create_app() -> Flask:
     def _record_failure(key: str) -> None:
         db.execute("INSERT INTO login_failures(key,ts) VALUES(?,?)", (key, time.time()))
 
+    def _home() -> str:
+        return url_for("desk_home" if config.HOME_VIEW == "desk" else "workspace")
+
     def _safe_next(nxt: str | None) -> str:
         nxt = nxt or ""
-        return nxt if nxt.startswith("/") and not nxt.startswith("//") and "\\" not in nxt else url_for("workspace")
+        return nxt if nxt.startswith("/") and not nxt.startswith("//") and "\\" not in nxt else _home()
+
+    def _back(app_id: int):
+        """Forms carry view=desk when posted from the desk view, so the user stays in the view they work in."""
+        return redirect(url_for("desk_case" if request.values.get("view") == "desk" else "view_application", app_id=app_id))
 
     def _complete_login(u: dict, nxt: str | None, how: str):
         session.clear()
@@ -288,7 +302,7 @@ def create_app() -> Flask:
                 )
             except (KeyError, ValueError):
                 flash("Please fill every required field with valid numbers.", "error")
-                return render_template("new_application.html", officers=officers, form=f), 400
+                return render_template("new_application.html", officers=officers, form=f, desk=f.get("view") == "desk"), 400
             errs = []
             if not vals["applicant_name"] or not vals["business_name"]: errs.append("Applicant and business names are required.")
             if not 10_000 <= vals["loan_amount"] <= 500_000_000: errs.append("Loan amount must be between ₹10,000 and ₹50 crore.")
@@ -298,7 +312,7 @@ def create_app() -> Flask:
             if not any(o["id"] == vals["officer_id"] for o in officers): errs.append("Choose a valid officer.")
             if errs:
                 for e in errs: flash(e, "error")
-                return render_template("new_application.html", officers=officers, form=f), 400
+                return render_template("new_application.html", officers=officers, form=f, desk=f.get("view") == "desk"), 400
             cols = ",".join(vals) + ",ref,created_by,branch,status,created_at,updated_at"
             app_id = db.execute(f"INSERT INTO applications({cols}) VALUES({','.join('?' * (len(vals) + 6))})",
                                 (*vals.values(), "TMP", g.user["id"], g.user["branch"], "DRAFT", db.now(), db.now()))
@@ -310,8 +324,13 @@ def create_app() -> Flask:
             for p in problems: flash(p, "error")
             for w in warns: flash(w, "warn")
             if saved: flash(f"{saved} document(s) uploaded.", "ok")
-            return redirect(url_for("view_application", app_id=app_id))
-        return render_template("new_application.html", officers=officers, form={})
+            if f.get("view") == "desk":
+                if saved and not problems:                     # upload and see: the analysis starts straight away
+                    orchestrator.start(app_id, g.user["username"])
+                elif saved:
+                    flash("Some files were not accepted. Check the list, then press Start analysis.", "warn")
+            return _back(app_id)
+        return render_template("new_application.html", officers=officers, form={}, desk=False)
 
     def save_uploads(app_id: int, files) -> tuple[int, list[str], list[str]]:
         """Each file: allowed type → size → duplicate → virus scan (ClamAV) → structural inspection in the sandbox
@@ -387,6 +406,48 @@ def create_app() -> Flask:
         return render_template("application.html", a=a, docs=docs, editable=a["status"] in EDITABLE,
                                agents=[AGENTS[k].card() for k in AGENT_ORDER], can_decide=g.user["role"] == "officer")
 
+    # ------------------------------------------------------------------ desk view (for daily users)
+    @app.get("/desk")
+    @login_required
+    def desk_home():
+        rows = db.query("SELECT a.*, o.full_name AS officer_name FROM applications a JOIN users o ON o.id=a.officer_id "
+                        "WHERE a.branch=? ORDER BY a.updated_at DESC LIMIT 200", (g.user["branch"],))
+        me = g.user
+        if me["role"] == "officer":
+            mine = [r for r in rows if r["status"] == "AWAITING_DECISION" and r["officer_id"] == me["id"]]
+            mine_title = "Waiting for your decision"
+        else:
+            mine = [r for r in rows if r["created_by"] == me["id"] and r["status"] in ("DRAFT", "DOCS_REQUESTED", "ERROR")]
+            mine_title = "Needs your action"
+        ids = {r["id"] for r in mine}
+        return render_template("desk_home.html", mine=mine, mine_title=mine_title, others=[r for r in rows if r["id"] not in ids])
+
+    @app.get("/desk/new")
+    @login_required
+    def desk_new():
+        officers = db.query("SELECT id,full_name,email FROM users WHERE role='officer' AND branch=? ORDER BY full_name",
+                            (g.user["branch"],))
+        return render_template("new_application.html", officers=officers, form={}, desk=True)
+
+    @app.get("/desk/<int:app_id>")
+    @login_required
+    def desk_case(app_id):
+        a = get_app_or_404(app_id)
+        docs = db.query("SELECT id,original_name,detected_format,size,av_status FROM documents WHERE application_id=? ORDER BY id", (app_id,))
+        cam_row = db.one("SELECT output_json FROM agent_runs WHERE application_id=? AND run_no=? AND agent_key='cam_report'",
+                         (app_id, a["run_count"])) if a["run_count"] else None
+        cam = db.loads(cam_row["output_json"]) if cam_row and cam_row["output_json"] else None
+        running = a["status"] == "PROCESSING" or orchestrator.is_running(app_id)
+        summ = (cam or {}).get("summary")
+        if cam and not summ:              # analysed before summaries existed: rebuild from the saved findings, no AI call
+            outs = {r["agent_key"]: db.loads(r["output_json"]) for r in db.query(
+                "SELECT agent_key, output_json FROM agent_runs WHERE application_id=? AND run_no=? AND output_json IS NOT NULL",
+                (app_id, a["run_count"])) if r["agent_key"] != "cam_report"}
+            summ = summary.build(a, outs, use_llm=False)
+        return render_template("desk_case.html", a=a, docs=docs, cam=cam, summary=summ, running=running,
+                               editable=a["status"] in EDITABLE and not running, can_decide=g.user["role"] == "officer",
+                               steps=DESK_STEPS)
+
     @app.post("/applications/<int:app_id>/documents")
     @login_required
     def add_documents(app_id):
@@ -398,7 +459,7 @@ def create_app() -> Flask:
         for w in warns: flash(w, "warn")
         if saved: flash(f"{saved} document(s) uploaded.", "ok")
         elif not problems: flash("No file selected.", "error")
-        return redirect(url_for("view_application", app_id=app_id))
+        return _back(app_id)
 
     @app.post("/applications/<int:app_id>/documents/<int:doc_id>/delete")
     @login_required
@@ -411,7 +472,7 @@ def create_app() -> Flask:
             Path(d["stored_path"]).unlink(missing_ok=True)
             db.execute("DELETE FROM documents WHERE id=?", (doc_id,))
             activity_log.log("DOCUMENT_REMOVED", g.user["username"], app_id, d["original_name"])
-        return redirect(url_for("view_application", app_id=app_id))
+        return _back(app_id)
 
     @app.post("/applications/<int:app_id>/start")
     @login_required
@@ -419,13 +480,13 @@ def create_app() -> Flask:
         a = get_app_or_404(app_id)
         if a["status"] not in EDITABLE:
             flash("This application is already being processed or has been decided.", "error")
-            return redirect(url_for("view_application", app_id=app_id))
+            return _back(app_id)
         if not db.query("SELECT 1 FROM documents WHERE application_id=?", (app_id,)):
             flash("Upload at least one document before starting.", "error")
-            return redirect(url_for("view_application", app_id=app_id))
+            return _back(app_id)
         if not orchestrator.start(app_id, g.user["username"]):
             flash("A run is already in progress.", "error")
-        return redirect(url_for("view_application", app_id=app_id))
+        return _back(app_id)
 
     @app.get("/api/applications/<int:app_id>/state")
     @login_required
@@ -476,7 +537,7 @@ def create_app() -> Flask:
         get_app_or_404(app_id)
         res = orchestrator.resend_email(app_id, g.user["username"])
         flash(res["detail"], "ok" if res["status"] == "sent" else "warn" if res["status"] == "queued_outbox" else "error")
-        return redirect(url_for("view_application", app_id=app_id))
+        return _back(app_id)
 
     @app.post("/applications/<int:app_id>/decision")
     @login_required
@@ -494,17 +555,17 @@ def create_app() -> Flask:
                              "Approve refused: documents do not match the applicant (identity mismatch)")
             flash("This case cannot be approved: the documents do not match the applicant. "
                   "Reject it, or request the applicant's own documents and re-run.", "error")
-            return redirect(url_for("view_application", app_id=app_id))
+            return _back(app_id)
         if choice in ("reject", "request_documents") and len(remarks) < 5:
             flash("Please record the reason (remarks) for rejecting or requesting documents.", "error")
-            return redirect(url_for("view_application", app_id=app_id))
+            return _back(app_id)
         status, label = DECISIONS[choice]
         db.execute("UPDATE applications SET status=?, decision=?, decision_by=?, decision_remarks=?, decision_at=?, updated_at=? WHERE id=?",
                    (status, label, g.user["full_name"], remarks, db.now(), db.now(), app_id))
         activity_log.log("OFFICER_DECISION", g.user["username"], app_id,
                          f"{label}. AI recommendation was {a['ai_recommendation'] or 'n/a'}. Remarks: {remarks or '—'}")
         flash(f"Decision recorded: {label}.", "ok")
-        return redirect(url_for("view_application", app_id=app_id))
+        return _back(app_id)
 
     # ------------------------------------------------------------------ activity log
     @app.get("/activity")
